@@ -186,7 +186,49 @@ TESTS: <tests/checks performed>
 REMAINING: <specific next actions>
 ```
 
-By default each task gets a maximum of four passes.
+By default each task gets a maximum of two passes.
+
+### When a task fails
+
+If a task exhausts its passes, stalls, or a pass hits a hard CLI error, Ralph Against the Machine prints a per-task diagnosis before stopping the run — no need to go spelunking through a multi-megabyte combined log to find out why:
+
+```text
+T05 (claude) -- full transcript: .ralph/.../logs/T05-claude.log
+  Worker's last reported message (.ralph/.../logs/T05-claude-pass-4.json):
+    ## Summary
+    Current Status: 58/89 tests passing (65% pass rate)
+    Main Blocking Issues (in priority order):
+    1. Multi-Scope Test Data Persistence (~15 tests blocked)
+    ...
+```
+
+This prefers the worker's own last reported message (for Claude, pulled out of the pass's JSON output rather than the raw blob) since that's usually the clearest diagnosis of what's actually blocking it. If no pass ever completed (e.g. a usage-limit error on the very first pass), it falls back to tailing the raw transcript instead. It also points at the full log to open for deeper digging, and — since the log is named after whichever agent a task *started* with — resolves the correct file even if `RALPH_AGENT_FAILOVER` switched agents mid-task.
+
+### Orchestrator repair
+
+```bash
+RALPH_TASK_REPAIR_ATTEMPTS=0 ./ratm.sh -f prompt.md
+```
+
+Default:
+
+```text
+RALPH_TASK_REPAIR_ATTEMPTS=1
+```
+
+Before giving up on a failed task, Ralph Against the Machine hands it to the stronger orchestrator-tier agent (Codex by default, same credit-limit failover to Claude as elsewhere) directly in the *same* worktree the worker left behind — carrying over whatever uncommitted progress exists, plus the exact failure diagnosis from `.ralph-progress.md` — rather than writing the whole task off.
+
+The orchestrator's job here is deliberately narrower than the worker's: resolve the actual blocker, then get out of the way — not grind out the rest of the task itself. The repair prompt asks for one of three outcomes:
+
+- **`STATUS: DONE`** — it finished the whole task anyway. Committed exactly like a normal worker pass and integrated in the same run.
+- **`STATUS: UNBLOCKED`** — the blocker is genuinely resolved (comprehensively — if it was a pattern repeated across multiple files, fixed everywhere it was blocking progress, not just one instance) but real implementation work remains. The task is handed back to a **fresh cheap-tier worker pass**, in the same worktree, with a **new `RALPH_MAX_PASSES` budget** — the orchestrator doesn't attempt the remaining acceptance criteria itself.
+- **`STATUS: CONTINUE`** — still stuck. Retried up to `RALPH_TASK_REPAIR_ATTEMPTS` before giving up.
+
+If the orchestrator can't resolve it either, or the worker gets stuck again even after being unblocked, Ralph Against the Machine reports a fresh diagnosis (same format as [When a task fails](#when-a-task-fails), pointed at whichever attempt actually failed) and stops the run rather than retrying indefinitely — genuinely unresolvable problems are surfaced to you, not silently churned on forever.
+
+Sibling tasks in the same wave that succeeded, were repaired, or were unblocked-and-completed are integrated regardless of whether every task in the wave was fixable; only genuinely still-failed tasks stop the run, and by then everything else is already safely integrated.
+
+Set this to `0` to disable and fail a task immediately on the old behaviour instead.
 
 ## Dependency waves
 
@@ -305,10 +347,10 @@ RALPH_MAX_PASSES=6 ./ratm.sh -f prompt.md
 Default:
 
 ```text
-RALPH_MAX_PASSES=4
+RALPH_MAX_PASSES=2
 ```
 
-This limits the number of fresh-context passes a worker can use before the task is considered failed.
+This limits the number of fresh-context passes a worker can use before the task is considered failed. Kept low by default since a task that isn't converging is usually better served by escalating (orchestrator repair, `--resume` with a stronger worker model/effort) than by burning many more identical-tier passes — see [Orchestrator repair](#orchestrator-repair) and [Resuming an interrupted run](#resuming-an-interrupted-run).
 
 ### Sandbox network access
 

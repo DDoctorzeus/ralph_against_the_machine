@@ -17,7 +17,7 @@ set -Eeuo pipefail
 #
 # Useful environment variables:
 #   RALPH_MAX_WORKERS=2       Parallel workers per dependency wave.
-#   RALPH_MAX_PASSES=4        Fresh-context passes per task.
+#   RALPH_MAX_PASSES=2        Fresh-context passes per task.
 #   RALPH_KEEP_WORKTREES=0    Keep temporary worktrees when set to 1.
 #   RALPH_ALLOW_DIRTY=0       Allow starting from a dirty repository when set to 1.
 #   RALPH_AUTO_YES=0          Skip the "start workers?" prompt when set to 1.
@@ -61,6 +61,22 @@ set -Eeuo pipefail
 #                             default (whatever each CLI is already configured
 #                             to use) since these passes benefit from a
 #                             stronger tier than the workers.
+#   RALPH_TASK_REPAIR_ATTEMPTS=1
+#                             When a task fails (exhausts its passes, stalls,
+#                             or hits a hard CLI error), hand it to the
+#                             stronger orchestrator-tier agent in the same
+#                             worktree -- with the failure diagnosis and
+#                             whatever progress already exists -- for this
+#                             many attempts before giving up on it. Its job
+#                             is narrower than the worker's: resolve the
+#                             actual blocker, then hand back to a fresh
+#                             cheap-tier worker pass (with a new
+#                             RALPH_MAX_PASSES budget) to finish the routine
+#                             remaining work -- not grind out the whole task
+#                             itself. If it can't resolve the blocker either,
+#                             the task is reported and the run stops rather
+#                             than retrying indefinitely. Set to 0 to disable
+#                             and fail the task immediately instead.
 #
 # Usage:
 #   ./ratm.sh "Implement ..."
@@ -69,7 +85,7 @@ set -Eeuo pipefail
 #   ./ratm.sh --resume .ralph/ralph-myrepo-20260101-120000-1234
 
 MAX_WORKERS="${RALPH_MAX_WORKERS:-2}"
-MAX_PASSES="${RALPH_MAX_PASSES:-4}"
+MAX_PASSES="${RALPH_MAX_PASSES:-2}"
 KEEP_WORKTREES="${RALPH_KEEP_WORKTREES:-0}"
 ALLOW_DIRTY="${RALPH_ALLOW_DIRTY:-0}"
 AUTO_YES="${RALPH_AUTO_YES:-0}"
@@ -80,6 +96,7 @@ AGENT_FAILOVER="${RALPH_AGENT_FAILOVER:-1}"
 SANDBOX_NETWORK="${RALPH_SANDBOX_NETWORK:-1}"
 STALL_LIMIT="${RALPH_STALL_LIMIT:-2}"
 RESUME_RUN_DIR="${RALPH_RESUME:-}"
+TASK_REPAIR_ATTEMPTS="${RALPH_TASK_REPAIR_ATTEMPTS:-1}"
 
 # Ralph-loop worker passes default to a cheap/fast tier (a repetitive,
 # fresh-context implementation loop doesn't need deep judgement).
@@ -109,7 +126,7 @@ Usage:
 
 Environment:
   RALPH_MAX_WORKERS=2
-  RALPH_MAX_PASSES=4
+  RALPH_MAX_PASSES=2
   RALPH_KEEP_WORKTREES=0
   RALPH_ALLOW_DIRTY=0
   RALPH_AUTO_YES=0
@@ -126,6 +143,7 @@ Environment:
   RALPH_ORCHESTRATOR_CODEX_REASONING_EFFORT=
   RALPH_ORCHESTRATOR_CLAUDE_MODEL=
   RALPH_ORCHESTRATOR_CLAUDE_EFFORT=
+  RALPH_TASK_REPAIR_ATTEMPTS=1
 USAGE
 }
 
@@ -237,6 +255,7 @@ is_positive_int "$MAX_PASSES" || die "RALPH_MAX_PASSES must be a positive intege
 [[ "$AGENT_FAILOVER" == "0" || "$AGENT_FAILOVER" == "1" ]] || die "RALPH_AGENT_FAILOVER must be 0 or 1"
 [[ "$SANDBOX_NETWORK" == "0" || "$SANDBOX_NETWORK" == "1" ]] || die "RALPH_SANDBOX_NETWORK must be 0 or 1"
 is_positive_int "$STALL_LIMIT" || die "RALPH_STALL_LIMIT must be a positive integer"
+[[ "$TASK_REPAIR_ATTEMPTS" =~ ^[0-9]+$ ]] || die "RALPH_TASK_REPAIR_ATTEMPTS must be a non-negative integer"
 [[ "${BASH_VERSINFO[0]}" -ge 4 ]] || die "Bash 4+ is required"
 
 for cmd in git jq codex claude; do
@@ -773,12 +792,20 @@ $(jq -r '"## Description\n\n" + .description + "\n\n## Acceptance criteria\n" + 
 $USER_PROMPT
 EOF
 
-    cat > "$progress" <<'PROGRESS'
+    # Only seed the placeholder if there's no progress file yet. On a normal
+    # first dispatch there never is (fresh worktree), but after orchestrator
+    # repair hands a task back (see repair_task()) this worktree/progress
+    # file already carries real notes on what was fixed and what's left --
+    # overwriting them here would destroy exactly the context repair paid to
+    # produce.
+    if [[ ! -f "$progress" ]]; then
+        cat > "$progress" <<'PROGRESS'
 STATUS: CONTINUE
 SUMMARY: No work completed yet.
 TESTS: Not run yet.
 REMAINING: Inspect the task and repository, then implement it.
 PROGRESS
+    fi
 
     cat > "$worker_prompt" <<'WORKER'
 You are an autonomous implementation worker in a Ralph-style fresh-context loop.
@@ -813,7 +840,17 @@ REMAINING: <specific next actions>
 Do not merely describe code changes: make the changes in the worktree.
 WORKER
 
-    : > "$task_log"
+    # Append rather than truncate when this log already has content: after
+    # orchestrator repair hands a task back (see the wave loop's UNBLOCKED
+    # handling), run_task_worker() is invoked again for the same id/agent,
+    # and truncating here would erase the very transcript that led to
+    # repair in the first place, right before describe_task_failure() might
+    # need it again.
+    if [[ -s "$task_log" ]]; then
+        printf '\n===== ORCHESTRATOR HAND-BACK: fresh %d-pass budget =====\n' "$MAX_PASSES" >> "$task_log"
+    else
+        : > "$task_log"
+    fi
 
     # failed_over tracks whether this task has already been redirected to the
     # other provider, so a task can fail over at most once (never ping-pongs
@@ -886,7 +923,7 @@ WORKER
     done
 
     if ! grep -qx 'STATUS: DONE' "$progress"; then
-        warn "$id exhausted $MAX_PASSES passes without STATUS: DONE"
+        warn "$id exhausted $MAX_PASSES passes without STATUS: DONE (see $task_log)"
         return 2
     fi
 
@@ -955,6 +992,234 @@ integrate_task() {
     fi
 
     git -C "$INTEGRATION_WT" rev-parse HEAD > "$TASK_DIR/$id.integrated-commit"
+}
+
+# Prints a compact, per-task diagnosis for a failed worker so "one or more
+# workers failed" doesn't send you spelunking through a multi-megabyte
+# combined log to find out why. Prefers the worker's own last pass output
+# (its own plain-language diagnosis of what's blocking it -- for Claude that
+# means pulling .result out of the pass's JSON rather than dumping the raw
+# blob) over the full transcript, falling back to tailing the transcript
+# only when no pass ever completed (e.g. a hard CLI error, such as a usage
+# limit, on the very first pass). Must run before die() tears down
+# worktrees via the cleanup_worktrees EXIT trap, since .ralph-progress.md
+# only exists inside the (disposable) worktree.
+describe_task_failure() {
+    local id="$1"
+    local agent="${AGENT[$id]}"
+    local wt="${WORKTREE_PATH[$id]:-}"
+    local progress="$wt/.ralph-progress.md"
+    local task_log last_pass
+
+    # The combined log is named after whichever agent run_task_worker
+    # started with, which can differ from AGENT[$id] (the FINAL agent) after
+    # a RALPH_AGENT_FAILOVER mid-task switch -- try both possible names
+    # rather than assuming the current agent's file is the right one.
+    if [[ -f "$LOG_DIR/$id-codex.log" ]]; then
+        task_log="$LOG_DIR/$id-codex.log"
+    else
+        task_log="$LOG_DIR/$id-claude.log"
+    fi
+
+    printf '\n\033[1m%s\033[0m (%s) -- full transcript: %s\n' "$id" "$agent" "$task_log"
+
+    last_pass="$(ls -v "$LOG_DIR/$id-$agent-pass-"* 2>/dev/null | tail -n1)"
+    if [[ -n "$last_pass" ]]; then
+        printf "  Worker's last reported message (%s):\n" "$last_pass"
+        if [[ "$last_pass" == *.json ]]; then
+            jq -r '.result // "(no result field in pass output)"' "$last_pass" 2>/dev/null | sed 's/^/    /'
+        else
+            sed 's/^/    /' "$last_pass"
+        fi
+    else
+        printf '  No pass completed -- last 12 lines of %s:\n' "$task_log"
+        tail -n 12 "$task_log" 2>/dev/null | sed 's/^/    /'
+    fi
+
+    if [[ -n "$wt" && -f "$progress" ]]; then
+        printf '  .ralph-progress.md at time of failure (worktree is removed once this run exits):\n'
+        sed 's/^/    /' "$progress"
+    fi
+}
+
+# When a task fails (exhausted its Ralph loop, stalled, or hit a hard CLI
+# error), hands it to the stronger orchestrator-tier agent directly in the
+# SAME worktree the worker left behind -- carrying over whatever uncommitted
+# progress plus the exact blocker described in .ralph-progress.md -- rather
+# than writing the whole task off. Defaults to Codex, with the same
+# credit-limit failover to Claude used elsewhere (RALPH_AGENT_FAILOVER), for
+# up to RALPH_TASK_REPAIR_ATTEMPTS combined attempts across both providers.
+#
+# The orchestrator's job here is narrower than the worker's: resolve the
+# actual blocker (comprehensively -- not just one instance of a pattern
+# that's still blocking the rest), not grind out the remaining acceptance
+# criteria itself. So there are three possible outcomes, not two:
+#   STATUS: DONE       -- it finished the whole task anyway. Commits exactly
+#                          like a normal worker pass; caller integrates it.
+#                          Returns 0.
+#   STATUS: UNBLOCKED  -- the blocker is genuinely resolved but real
+#                          implementation work remains. Left uncommitted,
+#                          on purpose, for a fresh cheap-tier worker pass to
+#                          pick up next. Returns 2.
+#   STATUS: CONTINUE   -- still stuck; retried up to RALPH_TASK_REPAIR_ATTEMPTS
+#                          before giving up. Returns 1 once exhausted -- the
+#                          task is then genuinely failed and must be
+#                          reported, not silently retried forever.
+repair_task() {
+    local id="$1"
+    local wt="${WORKTREE_PATH[$id]:-}"
+    local task_json="$TASK_DIR/$id.json"
+    local progress="$wt/.ralph-progress.md"
+    local task_md="$wt/.ralph-task.md"
+    local repair_prompt="$TASK_DIR/$id.repair-prompt.md"
+    local repair_log="$LOG_DIR/$id-repair.log"
+    local title agent attempt repair_out failed_over
+
+    [[ -n "$wt" && -d "$wt" ]] || return 1
+
+    title="$(jq -r '.title' "$task_json")"
+
+    cat > "$repair_prompt" <<EOF
+You are the orchestrator, stepping in on a Ralph-loop task that a worker got stuck on.
+
+$(jq -r '"## Task: " + .title + "\n\n" + .description + "\n\n## Acceptance criteria\n" + (.acceptance_criteria | map("- " + .) | join("\n"))' "$task_json")
+
+## Original implementation request
+
+$USER_PROMPT
+
+## What's already there
+
+This worktree already contains the worker's (uncommitted) progress so far -- inspect it and the git diff/status before doing anything. Do not discard existing work unless it's actually wrong.
+
+## What got the worker stuck
+
+$(cat "$progress" 2>/dev/null || echo "(no .ralph-progress.md found)")
+
+Rules:
+- Diagnose and fix the actual blocker described above.
+- If the blocker is a pattern repeated across multiple files or tests (e.g. a mocking approach, an API misuse), fix it comprehensively everywhere it currently blocks progress. Do not stop after patching a single occurrence and call it unblocked while the same wall still blocks the rest.
+- Once the blocker is genuinely resolved, stop there -- do not go on to implement the remaining acceptance criteria yourself. Your job is to make the remaining work routine for a follow-up pass, not to do that work.
+- Do not commit, push, merge, rebase or modify git remotes. The orchestrator (this script) owns integration.
+- If the task is genuinely infeasible to complete right now, say so plainly in .ralph-progress.md rather than guessing.
+
+At the END, overwrite .ralph-progress.md in exactly ONE of these three shapes:
+
+STATUS: DONE
+SUMMARY: <brief summary of implementation>
+TESTS: <commands run and results>
+REMAINING: none
+
+Use STATUS: DONE only if every acceptance criterion is implemented and the task is genuinely ready to integrate.
+
+STATUS: UNBLOCKED
+SUMMARY: <the blocker you fixed, and how you confirmed it is actually fixed -- not just no longer failing on the first occurrence>
+TESTS: <commands run and results>
+REMAINING: <the routine work still needed now that the blocker is resolved>
+
+Use STATUS: UNBLOCKED once the actual blocker is resolved but real implementation work still remains -- a fresh worker pass will continue from here next.
+
+STATUS: CONTINUE
+SUMMARY: <what this pass completed>
+TESTS: <commands run and results>
+REMAINING: <specific next actions, including what's actually blocking>
+
+Use STATUS: CONTINUE only if you have NOT resolved the blocker yet.
+EOF
+
+    : > "$repair_log"
+    agent="codex"
+    failed_over=0
+    attempt=1
+    while ((attempt <= TASK_REPAIR_ATTEMPTS)); do
+        printf '\n===== REPAIR ATTEMPT %d/%d (%s) =====\n' "$attempt" "$TASK_REPAIR_ATTEMPTS" "$agent" >> "$repair_log"
+
+        if [[ "$agent" == "codex" ]]; then
+            repair_out="$LOG_DIR/$id-repair-codex-attempt-$attempt.txt"
+            if ! codex_exec workspace-write "$wt" "$repair_prompt" "$repair_out" "" \
+                "$ORCH_CODEX_MODEL" "$ORCH_CODEX_REASONING_EFFORT" \
+                >>"$repair_log" 2>&1; then
+                if [[ "$AGENT_FAILOVER" == "1" ]] && ((! failed_over)) && is_credit_limit_error "$repair_log"; then
+                    warn "$id repair: Codex appears to have hit a usage/credit limit; failing over to Claude"
+                    agent="claude"
+                    failed_over=1
+                    continue
+                fi
+                warn "$id repair attempt $attempt (codex) failed to run; see $repair_log"
+                ((attempt+=1))
+                continue
+            fi
+            cat "$repair_out" >> "$repair_log" 2>/dev/null || true
+        else
+            local -a claude_orch_flags=()
+            [[ -n "$ORCH_CLAUDE_MODEL" ]] && claude_orch_flags+=(--model "$ORCH_CLAUDE_MODEL")
+            [[ -n "$ORCH_CLAUDE_EFFORT" ]] && claude_orch_flags+=(--effort "$ORCH_CLAUDE_EFFORT")
+            repair_out="$LOG_DIR/$id-repair-claude-attempt-$attempt.json"
+            if ! (
+                cd "$wt"
+                claude -p "$(cat "$repair_prompt")" \
+                    --output-format json \
+                    --permission-mode acceptEdits \
+                    --allowedTools Read Write Edit Glob Grep Bash \
+                    "${claude_orch_flags[@]}"
+            ) > "$repair_out" 2>>"$repair_log"; then
+                cat "$repair_out" >> "$repair_log" 2>/dev/null || true
+                warn "$id repair attempt $attempt (claude) failed to run; see $repair_log"
+                ((attempt+=1))
+                continue
+            fi
+            cat "$repair_out" >> "$repair_log" 2>/dev/null || true
+        fi
+
+        # repair_task runs synchronously (not backgrounded like
+        # run_task_worker), so updating AGENT[$id] directly below is safe and
+        # keeps assignments.tsv/cross-reference attribution accurate.
+        if grep -qx 'STATUS: DONE' "$progress"; then
+            rm -f "$task_md" "$progress"
+            git -C "$wt" add -A
+            git -C "$wt" \
+                -c user.name='Ralph Orchestrator' \
+                -c user.email='ralph@localhost' \
+                commit --allow-empty -m "ralph($id): $title (repaired by orchestrator)" >/dev/null
+            git -C "$wt" rev-parse HEAD > "$TASK_DIR/$id.worker-commit"
+            AGENT["$id"]="$agent"
+            return 0
+        elif grep -qx 'STATUS: UNBLOCKED' "$progress"; then
+            # Deliberately left uncommitted and progress.md left as-is (not
+            # reset) -- run_task_worker() only seeds the placeholder when no
+            # progress file exists yet, so the hand-back worker's first pass
+            # reads exactly what the orchestrator fixed and what's left.
+            AGENT["$id"]="$agent"
+            return 2
+        fi
+
+        ((attempt+=1))
+    done
+
+    return 1
+}
+
+# Prints a compact diagnosis of why orchestrator repair itself couldn't
+# resolve a task, mirroring describe_task_failure() but pointed at the
+# repair attempt(s) instead of the original worker pass(es) -- so a task
+# that fails even after repair is reported just as clearly as one that never
+# reached repair at all, per the "report back and exit" requirement below.
+describe_repair_failure() {
+    local id="$1"
+    local repair_log="$LOG_DIR/$id-repair.log"
+    local last_attempt
+
+    printf '\n\033[1m%s\033[0m -- orchestrator could not resolve it either; full repair transcript: %s\n' "$id" "$repair_log"
+
+    last_attempt="$(ls -v "$LOG_DIR/$id-repair-"*"-attempt-"* 2>/dev/null | tail -n1)"
+    if [[ -n "$last_attempt" ]]; then
+        printf "  Orchestrator's last reported message (%s):\n" "$last_attempt"
+        if [[ "$last_attempt" == *.json ]]; then
+            jq -r '.result // "(no result field in pass output)"' "$last_attempt" 2>/dev/null | sed 's/^/    /'
+        else
+            sed 's/^/    /' "$last_attempt"
+        fi
+    fi
 }
 
 # Task-scheduling helpers driving the dependency-wave loop below: is every
@@ -1067,12 +1332,59 @@ while ! all_done; do
     save_state
 
     if ((FAILED)); then
-        die "One or more workers failed. Logs and worktrees are under $RUN_DIR. Fix the underlying issue, then RALPH_RESUME=$RUN_DIR to retry the failed/unfinished tasks without redoing what already integrated."
+        printf '\n\033[1mFailure details\033[0m\n'
+        for id in "${BATCH[@]}"; do
+            [[ "${STATUS[$id]}" == "failed" ]] && describe_task_failure "$id"
+        done
+
+        if ((TASK_REPAIR_ATTEMPTS > 0)); then
+            printf '\n\033[1mOrchestrator repair\033[0m\n'
+            for id in "${BATCH[@]}"; do
+                [[ "${STATUS[$id]}" == "failed" ]] || continue
+                printf '  %-4s attempting repair (up to %d attempt(s))...\n' "$id" "$TASK_REPAIR_ATTEMPTS"
+
+                REPAIR_RESULT=0
+                repair_task "$id" || REPAIR_RESULT=$?
+
+                if ((REPAIR_RESULT == 0)); then
+                    STATUS["$id"]="implemented"
+                    ok "$id repaired by the orchestrator"
+                elif ((REPAIR_RESULT == 2)); then
+                    # UNBLOCKED: the orchestrator resolved the actual
+                    # blocker but deliberately left the remaining
+                    # (now-routine) work for a fresh cheap-tier worker pass,
+                    # in the same worktree, with a new RALPH_MAX_PASSES
+                    # budget -- rather than grinding it out itself.
+                    ok "$id unblocked by the orchestrator; handing back to a fresh ${AGENT[$id]} worker pass"
+                    rm -f "$TASK_DIR/$id.final-agent"
+                    if run_task_worker "$id" "${AGENT[$id]}" "${WORKTREE_PATH[$id]}" "${TASK_BRANCH[$id]}"; then
+                        [[ -f "$TASK_DIR/$id.final-agent" ]] && AGENT["$id"]="$(cat "$TASK_DIR/$id.final-agent")"
+                        STATUS["$id"]="implemented"
+                        ok "$id ${AGENT[$id]} worker completed after orchestrator hand-back"
+                    else
+                        [[ -f "$TASK_DIR/$id.final-agent" ]] && AGENT["$id"]="$(cat "$TASK_DIR/$id.final-agent")"
+                        warn "$id ${AGENT[$id]} worker failed again even after orchestrator hand-back"
+                        describe_task_failure "$id"
+                    fi
+                else
+                    # Exhausted RALPH_TASK_REPAIR_ATTEMPTS without resolving
+                    # it -- report clearly and let this fall through to the
+                    # die() below rather than retrying indefinitely.
+                    warn "$id could not be repaired by the orchestrator"
+                    describe_repair_failure "$id"
+                fi
+            done
+            save_state
+        fi
     fi
 
     # Serial integration is intentional: all tasks in this wave started from the
     # same integration HEAD, so independent results are cherry-picked one by one.
+    # Skips anything still "failed" (unrepaired) -- integrate everything that IS
+    # ready rather than throwing away already-good sibling work in this wave.
     for id in "${BATCH[@]}"; do
+        [[ "${STATUS[$id]}" == "implemented" ]] || continue
+
         commit="$(cat "$TASK_DIR/$id.worker-commit")"
         WORKER_COMMIT["$id"]="$commit"
 
@@ -1093,6 +1405,16 @@ while ! all_done; do
         fi
     done
     save_state
+
+    STILL_FAILED_IDS=()
+    for id in "${BATCH[@]}"; do
+        [[ "${STATUS[$id]}" == "failed" ]] && STILL_FAILED_IDS+=("$id")
+    done
+    if ((${#STILL_FAILED_IDS[@]} > 0)); then
+        REPAIR_SUFFIX=""
+        ((TASK_REPAIR_ATTEMPTS > 0)) && REPAIR_SUFFIX=" even after orchestrator repair"
+        die "Task(s) ${STILL_FAILED_IDS[*]} failed${REPAIR_SUFFIX}. Logs and worktrees are under $RUN_DIR. Fix the underlying issue, then RALPH_RESUME=$RUN_DIR to retry the failed/unfinished tasks without redoing what already integrated."
+    fi
 done
 
 # JSON schema forced onto Codex's final validation pass: a PASS/WARN/FAIL
