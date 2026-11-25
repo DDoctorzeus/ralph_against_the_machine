@@ -48,10 +48,14 @@ set -Eeuo pipefail
 #   RALPH_RESUME              Path to a previous run directory to continue.
 #                             Skips planning/confirmation, skips tasks already
 #                             integrated, and retries anything else (pending,
-#                             mid-flight or failed at the time of interruption)
-#                             from scratch. Task-level granularity only: a
-#                             task interrupted mid-pass restarts at pass 1
-#                             rather than resuming that exact pass.
+#                             mid-flight, failed or paused for input at the
+#                             time of interruption). A retried task starts
+#                             at pass 1 with a fresh pass budget, but on top
+#                             of the work its previous attempt left behind:
+#                             unfinished worktrees are snapshotted when a
+#                             run exits and restored on resume (falling back
+#                             to a clean start if the snapshot no longer
+#                             applies to the integration branch).
 #   RALPH_WORKER_CODEX_MODEL          Model for Codex Ralph-loop worker passes.
 #   RALPH_WORKER_CODEX_REASONING_EFFORT=low
 #                                     Reasoning effort for Codex worker passes.
@@ -615,9 +619,100 @@ worktree_diff_fingerprint() {
     git -C "$wt" diff HEAD -- . ':(exclude).ralph-task.md' ':(exclude).ralph-progress.md' 2>/dev/null | cksum
 }
 
+# Where an unfinished task's work-in-progress snapshot lives. A private ref
+# namespace rather than a branch: it keeps the snapshot commit alive without
+# cluttering `git branch`, and survives the task branch being deleted.
+task_wip_ref() {
+    printf 'refs/ralph-wip/%s/%s\n' "$RUN_ID" "$1"
+}
+
+# Snapshots one unfinished task worktree -- uncommitted changes, untracked
+# files and the Ralph control files (.ralph-progress.md is the context a
+# retry most needs) -- as a commit held by task_wip_ref(), so the worktree
+# can be removed without losing the work. A failed task used to be retried
+# from an empty worktree on resume, throwing away everything the worker and
+# any orchestrator repair had done (a real run lost a repaired task this
+# way; the cheap worker then redid it in two passes and declared it done).
+# Best-effort: any failure here just means that task restarts clean.
+snapshot_task_wip() {
+    local id="$1"
+    local wt="$WORKTREE_DIR/$id"
+
+    git -C "$wt" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+
+    git -C "$wt" add -A >/dev/null 2>&1 || return 0
+    if ! git -C "$wt" diff --cached --quiet 2>/dev/null; then
+        git -C "$wt" \
+            -c user.name='Ralph Orchestrator' \
+            -c user.email='ralph@localhost' \
+            commit -q --no-verify -m "ralph($id): work-in-progress snapshot" >/dev/null 2>&1 || return 0
+    fi
+
+    # Nothing beyond the integration branch means nothing worth restoring.
+    [[ "$(git -C "$wt" rev-list --count "$INTEGRATION_BRANCH..HEAD" 2>/dev/null || echo 0)" -gt 0 ]] || return 0
+
+    git -C "$REPO_ROOT" update-ref "$(task_wip_ref "$id")" "$(git -C "$wt" rev-parse HEAD)" >/dev/null 2>&1 || return 0
+    log "$id: unfinished work saved; resuming this run continues from it"
+}
+
+# Counterpart to snapshot_task_wip(): replays a previous attempt's snapshot
+# into this task's freshly created worktree, uncommitted, so the worker
+# carries on from it and the task still ends up as the single commit
+# integrate_task() cherry-picks. The integration branch may have moved on
+# since the snapshot was taken (other tasks integrated, follow-up tasks
+# added); if the snapshot no longer applies cleanly the worktree is reset
+# and the task simply starts clean, as it always used to.
+restore_task_wip() {
+    local id="$1"
+    local wt="$2"
+    local ref snap base progress="$wt/.ralph-progress.md"
+
+    ref="$(task_wip_ref "$id")"
+    snap="$(git -C "$REPO_ROOT" rev-parse -q --verify "$ref^{commit}" 2>/dev/null)" || return 0
+    base="$(git -C "$REPO_ROOT" merge-base "$snap" "$INTEGRATION_BRANCH" 2>/dev/null)" || return 0
+
+    if ! git -C "$wt" \
+        -c user.name='Ralph Orchestrator' \
+        -c user.email='ralph@localhost' \
+        cherry-pick --no-commit --allow-empty "$base..$snap" >/dev/null 2>&1; then
+        git -C "$wt" cherry-pick --abort >/dev/null 2>&1 || true
+        git -C "$wt" reset -q --hard HEAD >/dev/null 2>&1 || true
+        git -C "$wt" clean -fdq >/dev/null 2>&1 || true
+        warn "$id: saved work from the previous attempt no longer applies to the integration branch; starting this task clean"
+        return 0
+    fi
+
+    # A proposal file belongs to the escalation that wrote it (already copied
+    # to the run directory), not to the task's implementation.
+    rm -f "$wt/.ralph-proposed-tasks.json"
+
+    # A task paused on a question comes back with that question as its
+    # progress file. It has been answered by now (the answer is folded into
+    # .ralph-task.md), so say so rather than leave the worker reading a
+    # status that tells it to stop.
+    if [[ -f "$progress" ]] && grep -qx 'STATUS: NEEDS_HUMAN_INPUT' "$progress"; then
+        sed -i.bak 's/^STATUS: NEEDS_HUMAN_INPUT$/STATUS: CONTINUE/' "$progress" && rm -f "$progress.bak"
+        printf 'REMAINING: The question above was put to a human and has been answered -- follow the guidance section in .ralph-task.md, then finish the task.\n' >> "$progress"
+    fi
+
+    log "$id: continuing from the work its previous attempt left behind"
+}
+
 # Registered as an EXIT trap so worker/integration worktrees are always torn
-# down (unless RALPH_KEEP_WORKTREES=1), even on error or early die().
+# down (unless RALPH_KEEP_WORKTREES=1), even on error, early die() or an
+# interrupt. Before that, every task worktree that never got integrated is
+# snapshotted (see snapshot_task_wip()) so a resume can pick it back up.
 cleanup_worktrees() {
+    local wt_id
+    if [[ -d "$WORKTREE_DIR" && -n "${INTEGRATION_BRANCH:-}" ]]; then
+        while IFS= read -r -d '' wt; do
+            wt_id="$(basename "$wt")"
+            [[ "$wt_id" == "integration" ]] && continue
+            [[ -f "$TASK_DIR/$wt_id.integrated-commit" ]] && continue
+            snapshot_task_wip "$wt_id" || true
+        done < <(find "$WORKTREE_DIR" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null || true)
+    fi
+
     [[ "$KEEP_WORKTREES" == "1" ]] && return 0
 
     if [[ -d "$WORKTREE_DIR" ]]; then
@@ -798,8 +893,8 @@ AGENT_COUNTER=0
 # Persists STATUS/AGENT/commit state for every task to $RUN_DIR/state.json so
 # an interrupted run can be continued with RALPH_RESUME/--resume without
 # re-running already-integrated tasks. Task-level granularity only: a task
-# interrupted mid-flight is retried from scratch next time, not resumed
-# mid-pass.
+# interrupted mid-flight is retried from pass 1 next time, not resumed
+# mid-pass (though on top of its snapshotted work; see snapshot_task_wip()).
 save_state() {
     local id
     {
@@ -825,7 +920,7 @@ save_state() {
 # Resolving it (if $id.human-answer.md has since appeared) happens later,
 # right before the wave loop starts. Every other status at the time of
 # interruption (pending/running/implemented/failed) is left at the
-# "pending" default set above and retried from scratch.
+# "pending" default set above and retried.
 load_state() {
     local state_file="$RUN_DIR/state.json"
     [[ -f "$state_file" ]] || die "Resume target has no state.json: $RUN_DIR"
@@ -860,7 +955,9 @@ if [[ -n "$RESUME_RUN_DIR" ]]; then
     log "Resumed state: $DONE_COUNT/${#TASK_IDS[@]} tasks already integrated"
 
     # Anything not done may have left a worktree/branch behind from the
-    # interrupted attempt; clear it so this run can recreate it from scratch.
+    # interrupted attempt; clear it so this run can recreate it. The work
+    # itself isn't lost with it: it was snapshotted when that attempt exited
+    # and is restored when the task is next dispatched (restore_task_wip()).
     for id in "${TASK_IDS[@]}"; do
         [[ "${STATUS[$id]}" == "done" ]] && continue
         stale_safe_id="$(printf '%s' "$id" | tr -cs 'A-Za-z0-9._-' '-')"
@@ -1302,7 +1399,7 @@ describe_task_failure() {
     fi
 
     if [[ -n "$wt" && -f "$progress" ]]; then
-        printf '  .ralph-progress.md at time of failure (worktree is removed once this run exits):\n'
+        printf '  .ralph-progress.md at time of failure (the worktree is removed once this run exits; its contents are saved for a resume):\n'
         sed 's/^/    /' "$progress"
     fi
 }
@@ -1504,7 +1601,10 @@ EOF
             # reset) -- run_task_worker() only seeds the placeholder when no
             # progress file exists yet, so the hand-back worker's first pass
             # reads exactly what the orchestrator fixed and what's left.
-            AGENT["$id"]="$agent"
+            # AGENT[$id] is deliberately NOT switched to the repairing
+            # provider here: the hand-back goes to the provider the task
+            # already had, keeping the Codex/Claude split the scheduler
+            # chose instead of drifting every repaired task onto Codex.
             return 2
         elif grep -qx 'STATUS: NEEDS_HUMAN_INPUT' "$progress"; then
             # The worktree is disposable (removed by cleanup_worktrees on
@@ -1891,6 +1991,7 @@ run_waves() {
             STATUS["$id"]="running"
 
             git worktree add -q -b "$branch" "$wt" "$INTEGRATION_BRANCH"
+            restore_task_wip "$id" "$wt"
 
             printf '  %-4s %-6s %s\n' "$id" "$agent" "$(jq -r '.title' "$TASK_DIR/$id.json")"
 
@@ -2028,6 +2129,7 @@ run_waves() {
             integrated="$(cat "$TASK_DIR/$id.integrated-commit")"
             INTEGRATED_COMMIT["$id"]="$integrated"
             STATUS["$id"]="done"
+            git update-ref -d "$(task_wip_ref "$id")" >/dev/null 2>&1 || true
             printf '%s\t%s\t%s\t%s\n' "$id" "${AGENT[$id]}" "$commit" "$integrated" >> "$ASSIGNMENTS"
             ok "$id integrated as ${integrated:0:12}"
 

@@ -239,7 +239,7 @@ Before giving up on a failed task, Ralph Against the Machine hands it to the str
 The orchestrator's job here is deliberately narrower than the worker's: resolve the actual blocker, then get out of the way — not grind out the rest of the task itself. The repair prompt asks for one of four outcomes:
 
 - **`STATUS: DONE`** — it finished the whole task anyway. Committed exactly like a normal worker pass and integrated in the same run.
-- **`STATUS: UNBLOCKED`** — the blocker is genuinely resolved (comprehensively — if it was a pattern repeated across multiple files, fixed everywhere it was blocking progress, not just one instance) but real implementation work remains. The task is handed back to a **fresh cheap-tier worker pass**, in the same worktree, with a **new `RALPH_MAX_PASSES` budget** — the orchestrator doesn't attempt the remaining acceptance criteria itself.
+- **`STATUS: UNBLOCKED`** — the blocker is genuinely resolved (comprehensively — if it was a pattern repeated across multiple files, fixed everywhere it was blocking progress, not just one instance) but real implementation work remains. The task is handed back to a **fresh cheap-tier worker pass** from the same provider the task already had, in the same worktree, with a **new `RALPH_MAX_PASSES` budget** — the orchestrator doesn't attempt the remaining acceptance criteria itself.
 - **`STATUS: NEEDS_HUMAN_INPUT`** — this genuinely isn't something more engineering can resolve: an unreachable, ambiguous or conflicting acceptance criterion, a scope or product tradeoff, missing access it has no way to obtain. See [Escalating to a human](#escalating-to-a-human) below.
 - **`STATUS: CONTINUE`** — still stuck. Retried up to `RALPH_TASK_REPAIR_ATTEMPTS` before giving up.
 
@@ -543,9 +543,14 @@ On resume, Ralph Against the Machine:
 
 - Reuses the original task plan, base commit and integration branch rather than starting over.
 - Skips every task that was already integrated onto the integration branch.
-- Retries everything else from scratch — pending, still-running or failed tasks at the moment of interruption — including tasks that failed outright, so resuming also doubles as a retry mechanism once you've fixed whatever caused the failure.
+- Retries everything else — pending, still-running, failed or paused tasks at the moment of interruption — including tasks that failed outright, so resuming also doubles as a retry mechanism once you've fixed whatever caused the failure.
+- Continues each retried task from the work its previous attempt left behind, rather than from an empty worktree.
 
-This is task-level resume only: a task interrupted mid-pass restarts at pass 1 of its Ralph loop rather than continuing that exact pass, since per-pass progress isn't persisted outside the worker's own worktree.
+When a run exits for any reason (finished, failed, paused for input, interrupted), every task worktree that was never integrated is snapshotted first — uncommitted changes, new files and `.ralph-progress.md` — into a private ref, `refs/ralph-wip/<run_id>/<task>`. These don't show up in `git branch`. On resume the snapshot is replayed, uncommitted, into the task's new worktree, so the worker (or orchestrator repair) picks up where the last attempt stopped and the task still lands as a single commit. The ref is deleted once the task is integrated.
+
+The integration branch may have moved since the snapshot was taken. If the saved work no longer applies cleanly, that task is started clean instead and a warning says so.
+
+This is still task-level resume: a retried task restarts at pass 1 with a fresh pass budget rather than continuing the exact pass that was interrupted.
 
 ## Run artefacts
 
