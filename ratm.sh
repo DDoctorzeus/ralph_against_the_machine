@@ -9,8 +9,15 @@ set -Eeuo pipefail
 #   3. Print the task plan.
 #   4. Run ready tasks in parallel git worktrees, alternating Codex and Claude.
 #   5. Each worker gets fresh-context Ralph passes until it writes STATUS: DONE.
+#      That claim is independently checked by the orchestrator before it is
+#      believed (see RALPH_VERIFY_DONE below). A task that fails is handed to
+#      the orchestrator to repair; if even that needs a human decision, the
+#      run pauses on that task (see RALPH_TASK_REPAIR_ATTEMPTS below) without
+#      blocking independent ones.
 #   6. Cherry-pick completed task commits into a temporary integration branch.
-#   7. Ask Codex to validate the complete implementation.
+#   7. Ask Codex to validate the complete implementation. A FAIL verdict is
+#      turned into rework tasks that go back through steps 4-7 (see
+#      RALPH_VALIDATION_REWORK_CYCLES below).
 #   8. Ask whether to cross-reference each task with the opposite provider.
 #
 # Required: bash 4+, git, jq, codex, claude
@@ -73,10 +80,61 @@ set -Eeuo pipefail
 #                             cheap-tier worker pass (with a new
 #                             RALPH_MAX_PASSES budget) to finish the routine
 #                             remaining work -- not grind out the whole task
-#                             itself. If it can't resolve the blocker either,
-#                             the task is reported and the run stops rather
-#                             than retrying indefinitely. Set to 0 to disable
-#                             and fail the task immediately instead.
+#                             itself. Set to 0 to disable and fail the task
+#                             immediately instead.
+#   RALPH_TASK_REPAIR_CYCLES=2
+#                             If a hand-back worker pass still can't finish
+#                             after being unblocked, the task goes back to
+#                             the orchestrator for another repair round
+#                             rather than being treated as terminal -- with
+#                             the added context that it already unblocked
+#                             this once and that didn't fully resolve it,
+#                             which nudges it toward recognising a
+#                             NEEDS_HUMAN_INPUT situation instead of just
+#                             declaring UNBLOCKED again. Bounded by this many
+#                             total repair+hand-back cycles before the task
+#                             is reported and the run stops rather than
+#                             retrying indefinitely.
+#
+#                             Repair can also decide a task needs an actual
+#                             human decision (an unreachable/ambiguous/
+#                             conflicting acceptance criterion, a scope or
+#                             product tradeoff) rather than more engineering.
+#                             When it does, the run pauses on that task --
+#                             its question (and any orchestrator-proposed
+#                             follow-up tasks) is written to
+#                             <run_dir>/<id>.question.md -- while independent
+#                             tasks keep going. Answer by writing
+#                             <run_dir>/<id>.human-answer.md, then
+#                             RALPH_RESUME=<run_dir> to continue: your answer
+#                             is turned into either a finalized set of new
+#                             tasks (shown for confirmation, same gate and
+#                             RALPH_AUTO_YES behaviour as the initial plan,
+#                             then wired as dependencies of the original
+#                             task) or direct guidance folded into that
+#                             task's next attempt.
+#   RALPH_VERIFY_DONE=1       Before a worker's STATUS: DONE is believed, the
+#                             orchestrator-tier agent independently checks
+#                             every acceptance criterion in that worktree
+#                             (running the relevant tests/builds itself).
+#                             Cheap-tier workers do claim DONE on work that
+#                             is nowhere near it; a rejected claim is written
+#                             back into .ralph-progress.md as STATUS: CONTINUE
+#                             with the specific unmet criteria, so the next
+#                             pass -- or orchestrator repair, once passes run
+#                             out -- works from the real gap. Costs one
+#                             orchestrator pass per DONE claim. Set to 0 to
+#                             trust workers' DONE claims as-is.
+#   RALPH_VALIDATION_REWORK_CYCLES=1
+#                             When the final validation verdict is FAIL, turn
+#                             the validator's issues into rework tasks (one
+#                             per blamed task, ids V01, V02, ...), confirm
+#                             them with you (same gate and RALPH_AUTO_YES
+#                             behaviour as the initial plan), run them through
+#                             the normal worker/verify/repair/human-input
+#                             loop, then validate again -- up to this many
+#                             times per invocation. Set to 0 to just report
+#                             the FAIL verdict instead.
 #
 # Usage:
 #   ./ratm.sh "Implement ..."
@@ -97,6 +155,9 @@ SANDBOX_NETWORK="${RALPH_SANDBOX_NETWORK:-1}"
 STALL_LIMIT="${RALPH_STALL_LIMIT:-2}"
 RESUME_RUN_DIR="${RALPH_RESUME:-}"
 TASK_REPAIR_ATTEMPTS="${RALPH_TASK_REPAIR_ATTEMPTS:-1}"
+TASK_REPAIR_CYCLES="${RALPH_TASK_REPAIR_CYCLES:-2}"
+VERIFY_DONE="${RALPH_VERIFY_DONE:-1}"
+VALIDATION_REWORK_CYCLES="${RALPH_VALIDATION_REWORK_CYCLES:-1}"
 
 # Ralph-loop worker passes default to a cheap/fast tier (a repetitive,
 # fresh-context implementation loop doesn't need deep judgement).
@@ -144,6 +205,9 @@ Environment:
   RALPH_ORCHESTRATOR_CLAUDE_MODEL=
   RALPH_ORCHESTRATOR_CLAUDE_EFFORT=
   RALPH_TASK_REPAIR_ATTEMPTS=1
+  RALPH_TASK_REPAIR_CYCLES=2
+  RALPH_VERIFY_DONE=1
+  RALPH_VALIDATION_REWORK_CYCLES=1
 USAGE
 }
 
@@ -152,6 +216,11 @@ log()  { printf '\033[1;34m[ralph]\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m[ ok ]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[fail]\033[0m %s\n' "$*" >&2; exit 1; }
+# Like die(), but for the "orchestrator needs a human decision" pause: this
+# isn't a failure (nothing errored, other runnable work already finished),
+# so it gets its own visually distinct tag instead of the alarming red
+# [fail] one. Still a non-zero exit for scripting purposes.
+pause_for_input() { printf '\033[1;36m[input]\033[0m %s\n' "$*" >&2; exit 1; }
 
 require_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
@@ -159,6 +228,25 @@ require_cmd() {
 
 is_positive_int() {
     [[ "$1" =~ ^[1-9][0-9]*$ ]]
+}
+
+# If $path already exists, copies it to the next available "$path.bak-N"
+# before it gets overwritten, and logs where the backup went. Used for the
+# human-input escalation artifacts (question/proposed-tasks/answer), which
+# can otherwise be silently overwritten across multiple escalation rounds
+# for the same task, losing the earlier question or answer with no record.
+backup_if_exists() {
+    local path="$1"
+    [[ -f "$path" ]] || return 0
+
+    local dir base n=1
+    dir="$(dirname "$path")"
+    base="$(basename "$path")"
+    while [[ -f "$dir/$base.bak-$n" ]]; do
+        ((n+=1))
+    done
+    cp "$path" "$dir/$base.bak-$n"
+    log "Backed up $path to $dir/$base.bak-$n"
 }
 
 # Portable stand-in for GNU `realpath -m` (canonicalize, allow missing
@@ -256,6 +344,9 @@ is_positive_int "$MAX_PASSES" || die "RALPH_MAX_PASSES must be a positive intege
 [[ "$SANDBOX_NETWORK" == "0" || "$SANDBOX_NETWORK" == "1" ]] || die "RALPH_SANDBOX_NETWORK must be 0 or 1"
 is_positive_int "$STALL_LIMIT" || die "RALPH_STALL_LIMIT must be a positive integer"
 [[ "$TASK_REPAIR_ATTEMPTS" =~ ^[0-9]+$ ]] || die "RALPH_TASK_REPAIR_ATTEMPTS must be a non-negative integer"
+is_positive_int "$TASK_REPAIR_CYCLES" || die "RALPH_TASK_REPAIR_CYCLES must be a positive integer"
+[[ "$VERIFY_DONE" == "0" || "$VERIFY_DONE" == "1" ]] || die "RALPH_VERIFY_DONE must be 0 or 1"
+[[ "$VALIDATION_REWORK_CYCLES" =~ ^[0-9]+$ ]] || die "RALPH_VALIDATION_REWORK_CYCLES must be a non-negative integer"
 [[ "${BASH_VERSINFO[0]}" -ge 4 ]] || die "Bash 4+ is required"
 
 for cmd in git jq codex claude; do
@@ -456,23 +547,35 @@ claude_worker_exec() {
 # broad since Codex and Claude Code do not share a common error format.
 is_credit_limit_error() {
     grep -qiE \
-        'usage limit|rate.?limit|too many requests|quota exceeded|insufficient[ _]quota|insufficient credit|out of credits|credit limit|billing hard limit|exceeded your current quota|usage cap|upgrade your plan|\b429\b' \
+        'usage limit|spend(ing)? limit|rate.?limit|too many requests|quota exceeded|insufficient[ _]quota|insufficient credit|out of credits|credit limit|billing hard limit|exceeded your current quota|usage cap|upgrade your plan|\b429\b' \
         "$1" 2>/dev/null
 }
 
 # Fallback planner used when Codex's planning pass hits a usage/credit limit
-# (see RALPH_AGENT_FAILOVER). Claude's CLI has no --output-schema equivalent,
-# so the schema is appended to the prompt as an instruction instead and the
+# (see RALPH_AGENT_FAILOVER), and the same fallback for the other
+# schema-forced orchestrator passes (human-answer finalize, DONE
+# verification). Claude's CLI has no --output-schema equivalent, so the
+# schema is appended to the prompt as an instruction instead and the
 # response is trusted to be JSON; a stray markdown code fence (models add
 # these despite being told not to) is stripped before validating it parses.
+# Optional args: scratch_prefix names this call's intermediate files (must be
+# unique per caller when calls can overlap, as parallel DONE verifications
+# do), cwd is where Claude runs, and mode "work" swaps the read-only plan
+# permission mode for the worker tool set so the pass can run tests/builds.
 plan_with_claude() {
     local prompt_file="$1"
     local schema_file="$2"
     local output_file="$3"
     local log_file="$4"
-    local claude_prompt="$RUN_DIR/plan.claude-prompt.md"
-    local claude_json="$RUN_DIR/plan.claude-raw.json"
+    local scratch_prefix="${5:-$RUN_DIR/plan}"
+    local cwd="${6:-$REPO_ROOT}"
+    local mode="${7:-plan}"
+    local claude_prompt="$scratch_prefix.claude-prompt.md"
+    local claude_json="$scratch_prefix.claude-raw.json"
     local -a claude_orch_flags=()
+    local -a claude_mode_flags=(--permission-mode plan)
+
+    [[ "$mode" == "work" ]] && claude_mode_flags=(--permission-mode acceptEdits --allowedTools Read Write Edit Glob Grep Bash)
 
     [[ -n "$ORCH_CLAUDE_MODEL" ]] && claude_orch_flags+=(--model "$ORCH_CLAUDE_MODEL")
     [[ -n "$ORCH_CLAUDE_EFFORT" ]] && claude_orch_flags+=(--effort "$ORCH_CLAUDE_EFFORT")
@@ -484,10 +587,10 @@ plan_with_claude() {
     } > "$claude_prompt"
 
     if ! (
-        cd "$REPO_ROOT"
+        cd "$cwd"
         claude -p "$(cat "$claude_prompt")" \
             --output-format json \
-            --permission-mode plan \
+            "${claude_mode_flags[@]}" \
             "${claude_orch_flags[@]}"
     ) > "$claude_json" 2>&1; then
         cp "$claude_json" "$log_file"
@@ -714,21 +817,34 @@ save_state() {
     mv "$RUN_DIR/state.json.tmp" "$RUN_DIR/state.json"
 }
 
-# Restores STATUS/AGENT/commit state from a previous run's state.json. Only
-# tasks already "done" (integrated onto $INTEGRATION_BRANCH) are preserved;
-# every other status at the time of interruption (pending/running/implemented/
-# failed) is left at the "pending" default set above and retried from scratch.
+# Restores STATUS/AGENT/commit state from a previous run's state.json.
+# "done" (integrated) tasks are preserved as-is. "needs_input" is also
+# preserved rather than reset to pending -- it's not a failure, it's a
+# task deliberately paused on a human decision; resetting it would just
+# silently discard the question and re-run the whole thing from scratch.
+# Resolving it (if $id.human-answer.md has since appeared) happens later,
+# right before the wave loop starts. Every other status at the time of
+# interruption (pending/running/implemented/failed) is left at the
+# "pending" default set above and retried from scratch.
 load_state() {
     local state_file="$RUN_DIR/state.json"
     [[ -f "$state_file" ]] || die "Resume target has no state.json: $RUN_DIR"
 
     local id status agent worker_commit integrated_commit
     while IFS=$'\t' read -r id status agent worker_commit integrated_commit; do
-        [[ -z "$id" || "$status" != "done" ]] && continue
-        STATUS["$id"]="done"
-        AGENT["$id"]="$agent"
-        WORKER_COMMIT["$id"]="$worker_commit"
-        INTEGRATED_COMMIT["$id"]="$integrated_commit"
+        [[ -z "$id" ]] && continue
+        case "$status" in
+            done)
+                STATUS["$id"]="done"
+                AGENT["$id"]="$agent"
+                WORKER_COMMIT["$id"]="$worker_commit"
+                INTEGRATED_COMMIT["$id"]="$integrated_commit"
+                ;;
+            needs_input)
+                STATUS["$id"]="needs_input"
+                AGENT["$id"]="$agent"
+                ;;
+        esac
     done < <(jq -r 'to_entries[] | [.key, .value.status, .value.agent, .value.worker_commit, .value.integrated_commit] | @tsv' "$state_file")
 
     [[ -f "$RUN_DIR/agent-counter.txt" ]] && AGENT_COUNTER="$(cat "$RUN_DIR/agent-counter.txt")"
@@ -761,10 +877,134 @@ make_task_file() {
     jq --arg id "$id" '.tasks[] | select(.id == $id)' "$PLAN_JSON" > "$TASK_DIR/$id.json"
 }
 
+# Independent acceptance check on a worker's STATUS: DONE claim, run by the
+# orchestrator tier in the worker's own worktree before that claim is
+# believed (see RALPH_VERIFY_DONE). Workers are deliberately the cheapest
+# tier and will sometimes declare DONE on work that is nowhere near it (a
+# real run integrated a "complete" 80%-coverage pipeline task at ~14%
+# coverage this way, so the task never reached orchestrator repair or a
+# human at all). Schema-forced like the planner; workspace-write rather
+# than read-only because checking a criterion usually means running the
+# build/tests, which write artefacts.
+#
+# Returns 0 if the claim stands. Returns 1 if it was rejected, after
+# rewriting .ralph-progress.md to STATUS: CONTINUE with the specific unmet
+# criteria -- which is exactly what the next worker pass, and repair_task()
+# once passes run out, read as "what's left"/"what got the worker stuck".
+# Fails open (returns 0, with a warning) if the check itself can't run or
+# returns something unusable: an unverified DONE is no worse than the
+# behaviour without this check, and the final validation pass still follows.
+verify_done_claim() {
+    local id="$1"
+    local wt="$2"
+    local task_log="$3"
+    local task_json="$TASK_DIR/$id.json"
+    local progress="$wt/.ralph-progress.md"
+    local verify_prompt="$TASK_DIR/$id.verify-prompt.md"
+    local verify_schema="$TASK_DIR/$id.verify-schema.json"
+    local verify_result="$TASK_DIR/$id.verify-result.json"
+    local verify_log="$LOG_DIR/$id-verify.log"
+    local attempt_log="$LOG_DIR/$id-verify.last.log"
+    local claim verdict
+
+    [[ "$VERIFY_DONE" == "1" ]] || return 0
+
+    claim="$(cat "$progress" 2>/dev/null || true)"
+
+    # Every property is listed in "required": Codex's structured output
+    # rejects a schema with optional properties outright.
+    cat > "$verify_schema" <<'JSON'
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "verdict": { "type": "string", "enum": ["MET", "NOT_MET"] },
+    "summary": { "type": "string", "minLength": 1 },
+    "checks_run": { "type": "array", "items": { "type": "string" } },
+    "unmet": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": ["verdict", "summary", "checks_run", "unmet"]
+}
+JSON
+
+    cat > "$verify_prompt" <<EOF
+You are the orchestrator's independent acceptance check for a Ralph-loop task. A worker has just claimed the task is complete (STATUS: DONE). Workers are a cheap model tier and sometimes claim completion without actually meeting the acceptance criteria, so do not take anything in the claim on trust.
+
+$(jq -r '"## Task: " + .title + "\n\n" + .description + "\n\n## Acceptance criteria\n" + (.acceptance_criteria | map("- " + .) | join("\n"))' "$task_json")
+
+## Original implementation request
+
+$USER_PROMPT
+
+## The worker's completion claim
+
+$claim
+
+## What to do
+
+The worker's changes are uncommitted in this worktree: inspect git status and the diff against HEAD, then check every acceptance criterion against the actual code.
+Where a criterion is measurable (tests pass, a build succeeds, a coverage or other threshold is reached, a script runs cleanly), run the relevant command yourself and use its real result rather than the worker's reported one. Keep to checks relevant to this task.
+Do not fix, modify or commit anything -- this is verification only. Build and test artefacts created by the commands you run are fine.
+
+Verdict rules:
+- MET: every acceptance criterion is genuinely satisfied.
+- NOT_MET: anything else. List each unmet criterion in "unmet", specifically and with the evidence (command and result, or file) so a fresh worker pass knows exactly what remains. Leave "unmet" empty only for MET.
+
+Return ONLY data matching the supplied JSON schema.
+EOF
+
+    rm -f "$verify_result"
+    if ! codex_exec workspace-write "$wt" "$verify_prompt" "$verify_result" "$verify_schema" \
+        "$ORCH_CODEX_MODEL" "$ORCH_CODEX_REASONING_EFFORT" \
+        >"$attempt_log" 2>&1; then
+        if [[ "$AGENT_FAILOVER" == "1" ]] && is_credit_limit_error "$attempt_log"; then
+            cat "$attempt_log" >> "$verify_log"
+            warn "$id: Codex DONE verification hit a usage/credit limit; failing over to Claude"
+            plan_with_claude "$verify_prompt" "$verify_schema" "$verify_result" "$attempt_log" \
+                "$TASK_DIR/$id.verify" "$wt" work || true
+        fi
+    fi
+    cat "$attempt_log" >> "$verify_log" 2>/dev/null || true
+
+    verdict="$(jq -r '.verdict // empty' "$verify_result" 2>/dev/null || true)"
+    case "$verdict" in
+        MET)
+            printf '\n===== DONE VERIFIED by the orchestrator: %s =====\n' "$(jq -r '.summary' "$verify_result")" >> "$task_log"
+            return 0
+            ;;
+        NOT_MET)
+            ;;
+        *)
+            warn "$id: could not verify the worker's STATUS: DONE claim (see $verify_log); accepting it unverified"
+            printf '\n===== DONE VERIFICATION UNAVAILABLE: claim accepted unverified =====\n' >> "$task_log"
+            return 0
+            ;;
+    esac
+
+    # The rejected claim is quoted with a "> " prefix so its own
+    # "STATUS: DONE" line can never satisfy the exact-line match callers use.
+    {
+        printf 'STATUS: CONTINUE\n'
+        printf "SUMMARY: A previous pass claimed STATUS: DONE, but the orchestrator's independent acceptance check rejected it: %s\n" "$(jq -r '.summary' "$verify_result")"
+        printf 'TESTS: run by the acceptance check, not by the worker:\n'
+        jq -r '.checks_run[]? | "- " + .' "$verify_result"
+        printf 'REMAINING: each unmet acceptance criterion below must actually be satisfied, and proven by running the relevant command, before STATUS: DONE is claimed again. If one genuinely cannot be met, say exactly why here instead of claiming DONE.\n'
+        jq -r '.unmet[]? | "- " + .' "$verify_result"
+        printf '\nREJECTED CLAIM (for reference only):\n'
+        printf '%s\n' "$claim" | sed 's/^/> /'
+    } > "$progress"
+
+    printf '\n===== DONE CLAIM REJECTED by the orchestrator =====\n' >> "$task_log"
+    cat "$progress" >> "$task_log"
+    return 1
+}
+
 # Run the fresh-context Ralph loop for one task: write .ralph-task.md and an
 # initial .ralph-progress.md into the worker's worktree, then repeatedly
 # invoke the assigned agent (codex or claude) until it writes
-# "STATUS: DONE" to .ralph-progress.md or MAX_PASSES is exhausted.
+# "STATUS: DONE" to .ralph-progress.md -- and that claim survives
+# verify_done_claim() -- or MAX_PASSES is exhausted.
 # On success, commits the worktree changes and records the commit hash for
 # integrate_task() to cherry-pick later. Returns 1 on a worker execution
 # failure, 2 if passes were exhausted without STATUS: DONE.
@@ -791,6 +1031,16 @@ $(jq -r '"## Description\n\n" + .description + "\n\n## Acceptance criteria\n" + 
 
 $USER_PROMPT
 EOF
+
+    # If a human answered an orchestrator escalation for this task (see
+    # finalize_human_input()), fold that guidance in so this pass sees
+    # exactly what changed, not just the original description.
+    if [[ -f "$TASK_DIR/$id.human-guidance.md" ]]; then
+        {
+            printf '\n## Guidance from a human, in response to a question the orchestrator raised\n\n'
+            cat "$TASK_DIR/$id.human-guidance.md"
+        } >> "$task_md"
+    fi
 
     # Only seed the placeholder if there's no progress file yet. On a normal
     # first dispatch there never is (fresh worktree), but after orchestrator
@@ -830,6 +1080,7 @@ TESTS: <commands run and results>
 REMAINING: none
 
 Use STATUS: DONE only if every acceptance criterion is implemented and the task is genuinely ready to integrate.
+A STATUS: DONE claim is independently checked against every acceptance criterion (the checker runs the tests/builds itself); a claim that doesn't hold is rejected and the pass is wasted. If a criterion is not met yet, or you cannot meet it, do not claim DONE -- say exactly what is missing or blocking under REMAINING.
 If work remains, instead use:
 
 STATUS: CONTINUE
@@ -903,7 +1154,12 @@ WORKER
         fi
 
         if grep -qx 'STATUS: DONE' "$progress"; then
-            break
+            if verify_done_claim "$id" "$wt" "$task_log"; then
+                break
+            fi
+            # Rejected: .ralph-progress.md now says STATUS: CONTINUE with the
+            # unmet criteria, so this falls through like any unfinished pass.
+            warn "$id $agent claimed STATUS: DONE on pass $pass but the orchestrator's acceptance check rejected it (see $LOG_DIR/$id-verify.log)"
         fi
 
         fingerprint="$(worktree_diff_fingerprint "$wt")"
@@ -923,7 +1179,7 @@ WORKER
     done
 
     if ! grep -qx 'STATUS: DONE' "$progress"; then
-        warn "$id exhausted $MAX_PASSES passes without STATUS: DONE (see $task_log)"
+        warn "$id exhausted $MAX_PASSES passes without a verified STATUS: DONE (see $task_log)"
         return 2
     fi
 
@@ -1023,7 +1279,16 @@ describe_task_failure() {
 
     printf '\n\033[1m%s\033[0m (%s) -- full transcript: %s\n' "$id" "$agent" "$task_log"
 
-    last_pass="$(ls -v "$LOG_DIR/$id-$agent-pass-"* 2>/dev/null | tail -n1)"
+    # By modification time, not filename version: pass numbering restarts at
+    # 1 on every fresh run_task_worker() invocation (original dispatch, then
+    # again on an orchestrator hand-back), so a higher-numbered file left
+    # over from an earlier attempt under a larger RALPH_MAX_PASSES can still
+    # be sitting in this same long-lived run directory -- sorting by name
+    # would silently pick that stale file over the real latest one.
+    # `|| true`: with no pass file at all (the very case the fallback below
+    # exists for) ls fails, and under pipefail + set -e that would abort the
+    # whole script silently in the middle of the failure report.
+    last_pass="$(ls -t "$LOG_DIR/$id-$agent-pass-"* 2>/dev/null | head -n1 || true)"
     if [[ -n "$last_pass" ]]; then
         printf "  Worker's last reported message (%s):\n" "$last_pass"
         if [[ "$last_pass" == *.json ]]; then
@@ -1049,35 +1314,76 @@ describe_task_failure() {
 # than writing the whole task off. Defaults to Codex, with the same
 # credit-limit failover to Claude used elsewhere (RALPH_AGENT_FAILOVER), for
 # up to RALPH_TASK_REPAIR_ATTEMPTS combined attempts across both providers.
+# `cycle` (default 1) is which repair+hand-back round this is for this task
+# (see the caller's RALPH_TASK_REPAIR_CYCLES loop) -- passed through so the
+# prompt can recognise "I already unblocked this once and the follow-up
+# worker pass still didn't finish" as a signal to prefer
+# STATUS: NEEDS_HUMAN_INPUT over declaring it UNBLOCKED again.
 #
 # The orchestrator's job here is narrower than the worker's: resolve the
 # actual blocker (comprehensively -- not just one instance of a pattern
 # that's still blocking the rest), not grind out the remaining acceptance
-# criteria itself. So there are three possible outcomes, not two:
-#   STATUS: DONE       -- it finished the whole task anyway. Commits exactly
-#                          like a normal worker pass; caller integrates it.
-#                          Returns 0.
-#   STATUS: UNBLOCKED  -- the blocker is genuinely resolved but real
-#                          implementation work remains. Left uncommitted,
-#                          on purpose, for a fresh cheap-tier worker pass to
-#                          pick up next. Returns 2.
-#   STATUS: CONTINUE   -- still stuck; retried up to RALPH_TASK_REPAIR_ATTEMPTS
-#                          before giving up. Returns 1 once exhausted -- the
-#                          task is then genuinely failed and must be
-#                          reported, not silently retried forever.
+# criteria itself. So there are four possible outcomes, not two:
+#   STATUS: DONE              -- it finished the whole task anyway. Commits
+#                                 exactly like a normal worker pass; caller
+#                                 integrates it. Returns 0.
+#   STATUS: UNBLOCKED         -- the blocker is genuinely resolved but real
+#                                 implementation work remains. Left
+#                                 uncommitted, on purpose, for a fresh
+#                                 cheap-tier worker pass to pick up next.
+#                                 Returns 2.
+#   STATUS: NEEDS_HUMAN_INPUT -- this isn't something more engineering can
+#                                 resolve (an unreachable/ambiguous/
+#                                 conflicting acceptance criterion, a scope
+#                                 or product tradeoff, missing access it
+#                                 can't obtain itself). Question (and
+#                                 optionally a proposed task breakdown, see
+#                                 below) copied to $RUN_DIR before the
+#                                 worktree is cleaned up. Returns 3 -- the
+#                                 run pauses on this task (see the
+#                                 RALPH_TASK_REPAIR_ATTEMPTS docs above) but
+#                                 keeps making progress on independent ones.
+#   STATUS: CONTINUE          -- still stuck; retried up to
+#                                 RALPH_TASK_REPAIR_ATTEMPTS before giving up.
+#                                 Returns 1 once exhausted -- the task is then
+#                                 genuinely failed and must be reported, not
+#                                 silently retried forever.
 repair_task() {
     local id="$1"
+    local cycle="${2:-1}"
     local wt="${WORKTREE_PATH[$id]:-}"
     local task_json="$TASK_DIR/$id.json"
     local progress="$wt/.ralph-progress.md"
     local task_md="$wt/.ralph-task.md"
     local repair_prompt="$TASK_DIR/$id.repair-prompt.md"
     local repair_log="$LOG_DIR/$id-repair.log"
-    local title agent attempt repair_out failed_over
+    local title agent attempt repair_out failed_over repeat_cycle_note human_guidance_note
 
     [[ -n "$wt" && -d "$wt" ]] || return 1
 
     title="$(jq -r '.title' "$task_json")"
+
+    repeat_cycle_note=""
+    if ((cycle > 1)); then
+        repeat_cycle_note="
+
+## This is repeat visit #$cycle to this task
+
+You (or another orchestrator pass) already decided this was UNBLOCKED once, handed it to a fresh worker pass with a new pass budget, and that worker pass still didn't finish -- it's reporting the same kind of gap again below, not a new technical blocker. That's a strong signal this isn't actually a one-off blocker you can keep patching: lean towards STATUS: NEEDS_HUMAN_INPUT this time unless you can point to a genuinely new, specific, fixable blocker (not just \"needs more work\")."
+    fi
+
+    # A human may already have answered an earlier escalation of this task
+    # (see finalize_human_input()). Without it here the orchestrator would be
+    # deciding blind and could simply ask the same question again.
+    human_guidance_note=""
+    if [[ -f "$TASK_DIR/$id.human-guidance.md" ]]; then
+        human_guidance_note="
+## Guidance a human already gave on this task
+
+$(cat "$TASK_DIR/$id.human-guidance.md")
+
+Treat this as decided: do not ask the same question again."
+    fi
 
     cat > "$repair_prompt" <<EOF
 You are the orchestrator, stepping in on a Ralph-loop task that a worker got stuck on.
@@ -1095,15 +1401,17 @@ This worktree already contains the worker's (uncommitted) progress so far -- ins
 ## What got the worker stuck
 
 $(cat "$progress" 2>/dev/null || echo "(no .ralph-progress.md found)")
+$repeat_cycle_note
+$human_guidance_note
 
 Rules:
 - Diagnose and fix the actual blocker described above.
 - If the blocker is a pattern repeated across multiple files or tests (e.g. a mocking approach, an API misuse), fix it comprehensively everywhere it currently blocks progress. Do not stop after patching a single occurrence and call it unblocked while the same wall still blocks the rest.
 - Once the blocker is genuinely resolved, stop there -- do not go on to implement the remaining acceptance criteria yourself. Your job is to make the remaining work routine for a follow-up pass, not to do that work.
 - Do not commit, push, merge, rebase or modify git remotes. The orchestrator (this script) owns integration.
-- If the task is genuinely infeasible to complete right now, say so plainly in .ralph-progress.md rather than guessing.
+- If -- and only if -- this genuinely cannot be resolved through more engineering (an acceptance criterion that's unreachable or contradicts another, a scope/product tradeoff, missing access/credentials you have no way to obtain), stop and ask a human rather than guessing or quietly lowering the bar. Do not use this for ordinary technical difficulty; that's still your job to solve or leave as STATUS: CONTINUE.
 
-At the END, overwrite .ralph-progress.md in exactly ONE of these three shapes:
+At the END, overwrite .ralph-progress.md in exactly ONE of these four shapes:
 
 STATUS: DONE
 SUMMARY: <brief summary of implementation>
@@ -1119,12 +1427,19 @@ REMAINING: <the routine work still needed now that the blocker is resolved>
 
 Use STATUS: UNBLOCKED once the actual blocker is resolved but real implementation work still remains -- a fresh worker pass will continue from here next.
 
+STATUS: NEEDS_HUMAN_INPUT
+SUMMARY: <what's been tried and confirmed, and exactly why it cannot proceed without a decision>
+QUESTION: <the specific question(s) a human needs to answer>
+OPTIONS: <the realistic options as you see them, with a recommendation if you have one>
+
+Use STATUS: NEEDS_HUMAN_INPUT only for a genuine decision, per the rule above. When you use it, you may ALSO write a file named .ralph-proposed-tasks.json in this worktree: a JSON array of candidate follow-up tasks for a human to review, in this exact shape: [{"id": "H01", "title": "...", "description": "...", "acceptance_criteria": ["..."], "dependencies": []}]. Task ids must start with "H" followed by digits and must not repeat. Only propose tasks if you have a genuinely useful concrete breakdown in mind; it's fine to ask the question with no proposal.
+
 STATUS: CONTINUE
 SUMMARY: <what this pass completed>
 TESTS: <commands run and results>
 REMAINING: <specific next actions, including what's actually blocking>
 
-Use STATUS: CONTINUE only if you have NOT resolved the blocker yet.
+Use STATUS: CONTINUE only if you have NOT resolved the blocker yet and it doesn't call for STATUS: NEEDS_HUMAN_INPUT either.
 EOF
 
     : > "$repair_log"
@@ -1191,6 +1506,22 @@ EOF
             # reads exactly what the orchestrator fixed and what's left.
             AGENT["$id"]="$agent"
             return 2
+        elif grep -qx 'STATUS: NEEDS_HUMAN_INPUT' "$progress"; then
+            # The worktree is disposable (removed by cleanup_worktrees on
+            # exit), so copy the question -- and any proposed task
+            # breakdown -- into $RUN_DIR where it'll actually survive for a
+            # human to read and, eventually, RALPH_RESUME past. If this task
+            # was already escalated once before (e.g. retried and got stuck
+            # again on something different), back up the previous question/
+            # proposal first rather than silently losing it.
+            backup_if_exists "$RUN_DIR/$id.question.md"
+            cp "$progress" "$RUN_DIR/$id.question.md"
+            if [[ -f "$wt/.ralph-proposed-tasks.json" ]] && jq -e 'type == "array"' "$wt/.ralph-proposed-tasks.json" >/dev/null 2>&1; then
+                backup_if_exists "$RUN_DIR/$id.proposed-tasks.json"
+                cp "$wt/.ralph-proposed-tasks.json" "$RUN_DIR/$id.proposed-tasks.json"
+            fi
+            AGENT["$id"]="$agent"
+            return 3
         fi
 
         ((attempt+=1))
@@ -1211,7 +1542,10 @@ describe_repair_failure() {
 
     printf '\n\033[1m%s\033[0m -- orchestrator could not resolve it either; full repair transcript: %s\n' "$id" "$repair_log"
 
-    last_attempt="$(ls -v "$LOG_DIR/$id-repair-"*"-attempt-"* 2>/dev/null | tail -n1)"
+    # See describe_task_failure()'s matching comment: by modification time,
+    # not filename version, since repair can also be re-entered across
+    # resumes and a stale higher-numbered attempt file could otherwise win.
+    last_attempt="$(ls -t "$LOG_DIR/$id-repair-"*"-attempt-"* 2>/dev/null | head -n1 || true)"
     if [[ -n "$last_attempt" ]]; then
         printf "  Orchestrator's last reported message (%s):\n" "$last_attempt"
         if [[ "$last_attempt" == *.json ]]; then
@@ -1251,171 +1585,470 @@ task_ready() {
     return 0
 }
 
+# Runs one orchestrator-tier pass turning a human's free-text answer (plus
+# the original question and any proposed tasks) into ONE final, structured
+# decision: either a finalized task breakdown to merge into the live plan,
+# or direct guidance for $id to continue with on its next attempt. Schema-
+# forced and read-only (like the planner), not "write your own output file",
+# so there's no risk of the decision pass touching the actual repository
+# while it's just deciding. Falls over to Claude on a Codex credit limit via
+# the same plan_with_claude() helper the planner uses. Writes
+# $TASK_DIR/$id.finalize-result.json; returns 1 if neither Codex nor its
+# Claude fallback produce a usable decision.
+finalize_human_input() {
+    local id="$1"
+    local task_json="$TASK_DIR/$id.json"
+    local question_file="$RUN_DIR/$id.question.md"
+    local answer_file="$RUN_DIR/$id.human-answer.md"
+    local proposed_file="$RUN_DIR/$id.proposed-tasks.json"
+    local finalize_prompt="$TASK_DIR/$id.finalize-prompt.md"
+    local finalize_schema="$TASK_DIR/$id.finalize-schema.json"
+    local finalize_result="$TASK_DIR/$id.finalize-result.json"
+    local finalize_log="$LOG_DIR/$id-finalize.log"
+
+    # Every property is listed in "required": Codex's structured output
+    # rejects a schema with optional properties outright (HTTP 400,
+    # invalid_json_schema), so the unused one is returned empty instead.
+    cat > "$finalize_schema" <<'JSON'
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "decision": { "type": "string", "enum": ["new_tasks", "guidance"] },
+    "final_tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^H[0-9]{2,}$" },
+          "title": { "type": "string", "minLength": 1 },
+          "description": { "type": "string", "minLength": 1 },
+          "acceptance_criteria": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "dependencies": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "required": ["id", "title", "description", "acceptance_criteria", "dependencies"]
+      }
+    },
+    "guidance": { "type": "string" }
+  },
+  "required": ["decision", "final_tasks", "guidance"]
+}
+JSON
+
+    cat > "$finalize_prompt" <<EOF
+A worker got stuck on a Ralph-loop task and the orchestrator escalated it to a human. The human has now answered. Turn that into a final, actionable decision. Do not implement anything yourself -- this is a planning decision, not an implementation pass.
+
+$(jq -r '"## Task: " + .title + "\n\n" + .description + "\n\n## Acceptance criteria\n" + (.acceptance_criteria | map("- " + .) | join("\n"))' "$task_json")
+
+## The question that was asked
+
+$(cat "$question_file" 2>/dev/null)
+
+$(if [[ -f "$proposed_file" ]]; then printf '## The follow-up tasks proposed alongside it\n\n%s\n' "$(cat "$proposed_file")"; fi)
+
+## The human's answer
+
+$(cat "$answer_file" 2>/dev/null)
+
+Decide exactly one of:
+- "new_tasks": the answer means new follow-up tasks should be created (accepting the proposal above as-is, a modified version, or a different breakdown entirely). Put them in "final_tasks" and set "guidance" to an empty string. Task ids must start with "H" followed by at least two digits, must not repeat, and must not collide with any existing task id ($(jq -r '[.tasks[].id] | join(", ")' "$PLAN_JSON")). A new task may depend on other new tasks or on existing tasks, but never on $id itself: $id is retried automatically once every new task is done.
+- "guidance": the answer means task $id itself should simply continue with new direction and no new tasks are needed. Put it in "guidance" and set "final_tasks" to an empty array. Make the guidance concrete enough that a fresh worker picking up the task next knows exactly what changed.
+
+Return ONLY data matching the supplied JSON schema.
+EOF
+
+    if ! codex_exec read-only "$REPO_ROOT" "$finalize_prompt" "$finalize_result" "$finalize_schema" \
+        "$ORCH_CODEX_MODEL" "$ORCH_CODEX_REASONING_EFFORT" \
+        >"$finalize_log" 2>&1; then
+        if [[ "$AGENT_FAILOVER" == "1" ]] && is_credit_limit_error "$finalize_log"; then
+            warn "$id: Codex finalize pass hit a usage/credit limit; failing over to Claude"
+            if ! plan_with_claude "$finalize_prompt" "$finalize_schema" "$finalize_result" "$finalize_log"; then
+                warn "$id: Claude finalize fallback also failed; see $finalize_log"
+                return 1
+            fi
+        else
+            warn "$id: orchestrator finalize pass failed; see $finalize_log"
+            return 1
+        fi
+    fi
+
+    jq -e '.decision' "$finalize_result" >/dev/null 2>&1
+}
+
+# Merges a validated array of new tasks into the live plan: appended to
+# PLAN_JSON's .tasks, appended to TASK_IDS with STATUS=pending, and wired as
+# a dependency of the task that raised the escalation so it's retried once
+# they're all done. Caller has already confirmed this with the human.
+# origin_id may be empty (validation rework tasks belong to no paused task),
+# in which case nothing is rewired or reset.
+merge_new_tasks() {
+    local origin_id="$1"
+    local new_tasks_file="$2"
+    local new_id
+
+    jq --arg id "$origin_id" --slurpfile new "$new_tasks_file" '
+        .tasks += $new[0]
+        | .tasks |= map(if .id == $id then .dependencies += [$new[0][].id] else . end)
+    ' "$PLAN_JSON" > "$PLAN_JSON.tmp" && mv "$PLAN_JSON.tmp" "$PLAN_JSON"
+
+    while IFS= read -r new_id; do
+        [[ -z "$new_id" ]] && continue
+        TASK_IDS+=("$new_id")
+        STATUS["$new_id"]="pending"
+    done < <(jq -r '.[].id' "$new_tasks_file")
+
+    [[ -z "$origin_id" ]] || STATUS["$origin_id"]="pending"
+}
+
+# Called once a human's answer has actually been turned into a decision:
+# archives $id.human-answer.md to the next .bak-N and removes the original.
+# Removing it matters -- if the task is escalated again later with a NEW
+# question, an answer file still sitting there would be consumed on the next
+# resume as if it answered that new question.
+consume_human_answer() {
+    local id="$1"
+    backup_if_exists "$RUN_DIR/$id.human-answer.md"
+    rm -f "$RUN_DIR/$id.human-answer.md"
+}
+
+# Resolve any "needs_input" task whose $id.human-answer.md has appeared
+# since it was paused -- turning it into either merged follow-up tasks (new
+# tasks flow through the exact same confirmation gate as the initial plan,
+# honouring RALPH_AUTO_YES) or direct guidance folded into a retry. A task
+# with no answer yet is left alone: still "needs_input", so task_ready()
+# never selects it and independent work keeps moving regardless.
+if [[ -n "$RESUME_RUN_DIR" ]]; then
+    for id in "${TASK_IDS[@]}"; do
+        [[ "${STATUS[$id]}" == "needs_input" ]] || continue
+        [[ -f "$RUN_DIR/$id.human-answer.md" ]] || continue
+
+        log "Resolving human input for $id"
+        if ! finalize_human_input "$id"; then
+            warn "$id: could not turn your answer into a decision; it remains awaiting input"
+            continue
+        fi
+
+        FINALIZE_DECISION="$(jq -r '.decision' "$TASK_DIR/$id.finalize-result.json")"
+        case "$FINALIZE_DECISION" in
+            new_tasks)
+                if ! jq -e '.final_tasks | type == "array" and length > 0' "$TASK_DIR/$id.finalize-result.json" >/dev/null 2>&1; then
+                    warn "$id: finalize pass said new_tasks but produced none; it remains awaiting input"
+                    continue
+                fi
+                jq '.final_tasks' "$TASK_DIR/$id.finalize-result.json" > "$TASK_DIR/$id.final-tasks.json"
+
+                mapfile -t NEW_IDS < <(jq -r '.[].id' "$TASK_DIR/$id.final-tasks.json")
+                mapfile -t EXISTING_IDS < <(jq -r '.tasks[].id' "$PLAN_JSON")
+                COLLISION=0
+                for new_id in "${NEW_IDS[@]}"; do
+                    for existing_id in "${EXISTING_IDS[@]}"; do
+                        [[ "$new_id" == "$existing_id" ]] && COLLISION=1
+                    done
+                done
+                if ((COLLISION)); then
+                    warn "$id: proposed task id(s) collide with existing tasks; it remains awaiting input"
+                    continue
+                fi
+
+                # The Claude fallback isn't schema-forced, and neither
+                # provider is stopped from inventing a dependency, so check
+                # the shape here: a task depending on an unknown id (or on
+                # $id itself, which waits on these very tasks) could never
+                # become ready and would deadlock the run.
+                if ! jq -e 'all(.[]; (.id | type == "string" and test("^H[0-9]+$")) and (.title | type == "string") and (.description | type == "string") and (.acceptance_criteria | type == "array") and (.dependencies | type == "array"))' \
+                    "$TASK_DIR/$id.final-tasks.json" >/dev/null 2>&1; then
+                    warn "$id: finalize pass produced malformed follow-up tasks (see $TASK_DIR/$id.final-tasks.json); it remains awaiting input"
+                    continue
+                fi
+                BAD_NEW_TASKS="$(jq -r --arg origin "$id" --slurpfile plan "$PLAN_JSON" '
+                    ([$plan[0].tasks[].id] + [.[].id]) as $known
+                    | ([.[].id] | group_by(.)[] | select(length > 1) | "duplicate id \(.[0])"),
+                      (.[] | .id as $tid | .dependencies[]
+                        | select(. == $origin or . == $tid or ((. as $d | $known | index($d)) == null))
+                        | "\($tid) depends on \(.)")
+                ' "$TASK_DIR/$id.final-tasks.json")"
+                if [[ -n "$BAD_NEW_TASKS" ]]; then
+                    warn "$id: follow-up tasks are not schedulable (${BAD_NEW_TASKS//$'\n'/; }); it remains awaiting input"
+                    continue
+                fi
+
+                printf '\n\033[1mFollow-up tasks for %s\033[0m\n' "$id"
+                jq -r '
+                  .[] |
+                  "\(.id)  \(.title)" +
+                  "\n    Depends: " + (if (.dependencies | length) == 0 then "none" else (.dependencies | join(", ")) end) +
+                  "\n    \(.description)" +
+                  "\n" + (.acceptance_criteria | map("      - " + .) | join("\n")) + "\n"
+                ' "$TASK_DIR/$id.final-tasks.json"
+
+                if [[ "$AUTO_YES" != "1" ]]; then
+                    read -r -p "Spawn workers for these new tasks? [Y/n] " answer || answer="n"
+                    case "${answer:-y}" in
+                        y|Y|yes|YES) ;;
+                        *) log "Declined -- $id remains awaiting input"; continue ;;
+                    esac
+                fi
+
+                merge_new_tasks "$id" "$TASK_DIR/$id.final-tasks.json"
+                # $id is retried once the new tasks are done; give that retry
+                # (and any later repair pass) the decision it was waiting on.
+                {
+                    printf 'This task was escalated to a human, and follow-up tasks %s were created from their answer. Those are integrated before this attempt starts, so build on them.\n\n' "${NEW_IDS[*]}"
+                    printf 'The question that was asked:\n\n'
+                    cat "$RUN_DIR/$id.question.md" 2>/dev/null || true
+                    printf '\nThe answer:\n\n'
+                    cat "$RUN_DIR/$id.human-answer.md"
+                } > "$TASK_DIR/$id.human-guidance.md"
+                consume_human_answer "$id"
+                ok "$id: merged ${#NEW_IDS[@]} new task(s), reset to pending"
+                ;;
+            guidance)
+                if ! jq -e '.guidance | type == "string" and length > 0' "$TASK_DIR/$id.finalize-result.json" >/dev/null 2>&1; then
+                    warn "$id: finalize pass said guidance but produced none; it remains awaiting input"
+                    continue
+                fi
+                jq -r '.guidance' "$TASK_DIR/$id.finalize-result.json" > "$TASK_DIR/$id.human-guidance.md"
+                consume_human_answer "$id"
+                STATUS["$id"]="pending"
+                ok "$id: resuming with your guidance folded in"
+                ;;
+            *)
+                warn "$id: finalize pass returned an unrecognized decision; it remains awaiting input"
+                ;;
+        esac
+    done
+    save_state
+fi
+
 # Main scheduling loop: each iteration is one "wave" that runs every
 # currently-ready task (up to MAX_WORKERS in parallel) in its own worktree,
 # waits for all of them, then integrates and marks them done before the next
 # wave picks up newly-unblocked tasks.
+# Wrapped in a function because it runs more than once per invocation: again
+# after each batch of validation rework tasks is queued (see the main loop at
+# the bottom). Returns once every task is done; pauses or dies otherwise.
 WAVE=0
-while ! all_done; do
-    ((WAVE+=1))
-    READY=()
+run_waves() {
+    while ! all_done; do
+        ((WAVE+=1))
+        READY=()
 
-    for id in "${TASK_IDS[@]}"; do
-        if [[ "${STATUS[$id]}" == "pending" ]] && task_ready "$id"; then
-            READY+=("$id")
-        fi
-    done
-
-    if ((${#READY[@]} == 0)); then
-        die "No runnable task remains but $(pending_count) tasks are pending. Dependency cycle or failed prerequisite."
-    fi
-
-    BATCH=("${READY[@]:0:MAX_WORKERS}")
-    printf '\n\033[1mWave %d\033[0m\n' "$WAVE"
-
-    declare -A ID_TO_PID=()
-
-    for id in "${BATCH[@]}"; do
-        make_task_file "$id"
-
-        # Alternate agents across the run so ready tasks are balanced
-        # between Codex and Claude rather than one provider doing everything.
-        if ((AGENT_COUNTER % 2 == 0)); then
-            agent="codex"
-        else
-            agent="claude"
-        fi
-        ((AGENT_COUNTER+=1))
-
-        safe_id="$(printf '%s' "$id" | tr -cs 'A-Za-z0-9._-' '-')"
-        branch="${INTEGRATION_BRANCH}-${safe_id}"
-        wt="$WORKTREE_DIR/$safe_id"
-
-        AGENT["$id"]="$agent"
-        TASK_BRANCH["$id"]="$branch"
-        WORKTREE_PATH["$id"]="$wt"
-        STATUS["$id"]="running"
-
-        git worktree add -q -b "$branch" "$wt" "$INTEGRATION_BRANCH"
-
-        printf '  %-4s %-6s %s\n' "$id" "$agent" "$(jq -r '.title' "$TASK_DIR/$id.json")"
-
-        # Launch the worker in the background so this wave's tasks run
-        # concurrently; PIDs are collected below so we can wait on each.
-        run_task_worker "$id" "$agent" "$wt" "$branch" &
-        ID_TO_PID["$id"]=$!
-    done
-    save_state
-
-    FAILED=0
-    for id in "${BATCH[@]}"; do
-        pid="${ID_TO_PID[$id]}"
-        result=0
-        wait "$pid" || result=$?
-
-        # run_task_worker runs in a background subshell, so a mid-task
-        # failover (agent switched due to a credit/usage limit) can't update
-        # this parent shell's AGENT array directly; it's relayed via a file.
-        if [[ -f "$TASK_DIR/$id.final-agent" ]]; then
-            AGENT["$id"]="$(cat "$TASK_DIR/$id.final-agent")"
-        fi
-
-        if ((result == 0)); then
-            STATUS["$id"]="implemented"
-            ok "$id ${AGENT[$id]} worker completed"
-        else
-            STATUS["$id"]="failed"
-            FAILED=1
-            warn "$id ${AGENT[$id]} worker failed"
-        fi
-    done
-    save_state
-
-    if ((FAILED)); then
-        printf '\n\033[1mFailure details\033[0m\n'
-        for id in "${BATCH[@]}"; do
-            [[ "${STATUS[$id]}" == "failed" ]] && describe_task_failure "$id"
+        for id in "${TASK_IDS[@]}"; do
+            if [[ "${STATUS[$id]}" == "pending" ]] && task_ready "$id"; then
+                READY+=("$id")
+            fi
         done
 
-        if ((TASK_REPAIR_ATTEMPTS > 0)); then
-            printf '\n\033[1mOrchestrator repair\033[0m\n'
-            for id in "${BATCH[@]}"; do
-                [[ "${STATUS[$id]}" == "failed" ]] || continue
-                printf '  %-4s attempting repair (up to %d attempt(s))...\n' "$id" "$TASK_REPAIR_ATTEMPTS"
-
-                REPAIR_RESULT=0
-                repair_task "$id" || REPAIR_RESULT=$?
-
-                if ((REPAIR_RESULT == 0)); then
-                    STATUS["$id"]="implemented"
-                    ok "$id repaired by the orchestrator"
-                elif ((REPAIR_RESULT == 2)); then
-                    # UNBLOCKED: the orchestrator resolved the actual
-                    # blocker but deliberately left the remaining
-                    # (now-routine) work for a fresh cheap-tier worker pass,
-                    # in the same worktree, with a new RALPH_MAX_PASSES
-                    # budget -- rather than grinding it out itself.
-                    ok "$id unblocked by the orchestrator; handing back to a fresh ${AGENT[$id]} worker pass"
-                    rm -f "$TASK_DIR/$id.final-agent"
-                    if run_task_worker "$id" "${AGENT[$id]}" "${WORKTREE_PATH[$id]}" "${TASK_BRANCH[$id]}"; then
-                        [[ -f "$TASK_DIR/$id.final-agent" ]] && AGENT["$id"]="$(cat "$TASK_DIR/$id.final-agent")"
-                        STATUS["$id"]="implemented"
-                        ok "$id ${AGENT[$id]} worker completed after orchestrator hand-back"
-                    else
-                        [[ -f "$TASK_DIR/$id.final-agent" ]] && AGENT["$id"]="$(cat "$TASK_DIR/$id.final-agent")"
-                        warn "$id ${AGENT[$id]} worker failed again even after orchestrator hand-back"
-                        describe_task_failure "$id"
-                    fi
-                else
-                    # Exhausted RALPH_TASK_REPAIR_ATTEMPTS without resolving
-                    # it -- report clearly and let this fall through to the
-                    # die() below rather than retrying indefinitely.
-                    warn "$id could not be repaired by the orchestrator"
-                    describe_repair_failure "$id"
-                fi
+        if ((${#READY[@]} == 0)); then
+            NEEDS_INPUT_IDS=()
+            for id in "${TASK_IDS[@]}"; do
+                [[ "${STATUS[$id]}" == "needs_input" ]] && NEEDS_INPUT_IDS+=("$id")
             done
-            save_state
-        fi
-    fi
-
-    # Serial integration is intentional: all tasks in this wave started from the
-    # same integration HEAD, so independent results are cherry-picked one by one.
-    # Skips anything still "failed" (unrepaired) -- integrate everything that IS
-    # ready rather than throwing away already-good sibling work in this wave.
-    for id in "${BATCH[@]}"; do
-        [[ "${STATUS[$id]}" == "implemented" ]] || continue
-
-        commit="$(cat "$TASK_DIR/$id.worker-commit")"
-        WORKER_COMMIT["$id"]="$commit"
-
-        if ! integrate_task "$id" "$commit"; then
-            STATUS["$id"]="failed"
-            die "Could not integrate $id. See $LOG_DIR/$id-cherry-pick.err"
+            if ((${#NEEDS_INPUT_IDS[@]} > 0)); then
+                printf '\n\033[1mAwaiting your input\033[0m\n'
+                for id in "${NEEDS_INPUT_IDS[@]}"; do
+                    printf '  %-4s see %s\n' "$id" "$RUN_DIR/$id.question.md"
+                    [[ -f "$RUN_DIR/$id.proposed-tasks.json" ]] && printf '       proposed follow-up tasks: %s\n' "$RUN_DIR/$id.proposed-tasks.json"
+                done
+                pause_for_input "Task(s) ${NEEDS_INPUT_IDS[*]} need your input before this run can continue (nothing failed -- everything else runnable has already been done). Answer in $RUN_DIR/<id>.human-answer.md for each, then RALPH_RESUME=$RUN_DIR to continue."
+            fi
+            die "No runnable task remains but $(pending_count) tasks are pending. Dependency cycle or failed prerequisite."
         fi
 
-        integrated="$(cat "$TASK_DIR/$id.integrated-commit")"
-        INTEGRATED_COMMIT["$id"]="$integrated"
-        STATUS["$id"]="done"
-        printf '%s\t%s\t%s\t%s\n' "$id" "${AGENT[$id]}" "$commit" "$integrated" >> "$ASSIGNMENTS"
-        ok "$id integrated as ${integrated:0:12}"
+        BATCH=("${READY[@]:0:MAX_WORKERS}")
+        printf '\n\033[1mWave %d\033[0m\n' "$WAVE"
 
-        if [[ "$KEEP_WORKTREES" != "1" ]]; then
-            git worktree remove --force "${WORKTREE_PATH[$id]}" >/dev/null 2>&1 || true
-            git branch -D "${TASK_BRANCH[$id]}" >/dev/null 2>&1 || true
+        declare -A ID_TO_PID=()
+
+        for id in "${BATCH[@]}"; do
+            make_task_file "$id"
+
+            # Alternate agents across the run so ready tasks are balanced
+            # between Codex and Claude rather than one provider doing everything.
+            if ((AGENT_COUNTER % 2 == 0)); then
+                agent="codex"
+            else
+                agent="claude"
+            fi
+            ((AGENT_COUNTER+=1))
+
+            safe_id="$(printf '%s' "$id" | tr -cs 'A-Za-z0-9._-' '-')"
+            branch="${INTEGRATION_BRANCH}-${safe_id}"
+            wt="$WORKTREE_DIR/$safe_id"
+
+            AGENT["$id"]="$agent"
+            TASK_BRANCH["$id"]="$branch"
+            WORKTREE_PATH["$id"]="$wt"
+            STATUS["$id"]="running"
+
+            git worktree add -q -b "$branch" "$wt" "$INTEGRATION_BRANCH"
+
+            printf '  %-4s %-6s %s\n' "$id" "$agent" "$(jq -r '.title' "$TASK_DIR/$id.json")"
+
+            # Launch the worker in the background so this wave's tasks run
+            # concurrently; PIDs are collected below so we can wait on each.
+            run_task_worker "$id" "$agent" "$wt" "$branch" &
+            ID_TO_PID["$id"]=$!
+        done
+        save_state
+
+        FAILED=0
+        for id in "${BATCH[@]}"; do
+            pid="${ID_TO_PID[$id]}"
+            result=0
+            wait "$pid" || result=$?
+
+            # run_task_worker runs in a background subshell, so a mid-task
+            # failover (agent switched due to a credit/usage limit) can't update
+            # this parent shell's AGENT array directly; it's relayed via a file.
+            if [[ -f "$TASK_DIR/$id.final-agent" ]]; then
+                AGENT["$id"]="$(cat "$TASK_DIR/$id.final-agent")"
+            fi
+
+            if ((result == 0)); then
+                STATUS["$id"]="implemented"
+                ok "$id ${AGENT[$id]} worker completed"
+            else
+                STATUS["$id"]="failed"
+                FAILED=1
+                warn "$id ${AGENT[$id]} worker failed"
+            fi
+        done
+        save_state
+
+        if ((FAILED)); then
+            printf '\n\033[1mFailure details\033[0m\n'
+            for id in "${BATCH[@]}"; do
+                [[ "${STATUS[$id]}" == "failed" ]] && describe_task_failure "$id"
+            done
+
+            if ((TASK_REPAIR_ATTEMPTS > 0)); then
+                printf '\n\033[1mOrchestrator repair\033[0m\n'
+                for id in "${BATCH[@]}"; do
+                    [[ "${STATUS[$id]}" == "failed" ]] || continue
+
+                    # A failed hand-back (the worker still couldn't finish even
+                    # after the orchestrator unblocked it) goes back to the
+                    # orchestrator for another look rather than being treated as
+                    # terminal -- with richer context each time (see repair_task's
+                    # cycle>1 nudge), that's often exactly the signal it needs to
+                    # recognise a NEEDS_HUMAN_INPUT situation instead of
+                    # declaring UNBLOCKED again and looping on the same gap.
+                    # Bounded by RALPH_TASK_REPAIR_CYCLES so it can't loop forever.
+                    REPAIR_CYCLE=1
+                    while ((REPAIR_CYCLE <= TASK_REPAIR_CYCLES)); do
+                        printf '  %-4s attempting repair (cycle %d/%d, up to %d attempt(s))...\n' \
+                            "$id" "$REPAIR_CYCLE" "$TASK_REPAIR_CYCLES" "$TASK_REPAIR_ATTEMPTS"
+
+                        REPAIR_RESULT=0
+                        repair_task "$id" "$REPAIR_CYCLE" || REPAIR_RESULT=$?
+
+                        if ((REPAIR_RESULT == 0)); then
+                            STATUS["$id"]="implemented"
+                            ok "$id repaired by the orchestrator"
+                            break
+                        elif ((REPAIR_RESULT == 2)); then
+                            # UNBLOCKED: the orchestrator resolved the actual
+                            # blocker but deliberately left the remaining
+                            # (now-routine) work for a fresh cheap-tier worker
+                            # pass, in the same worktree, with a new
+                            # RALPH_MAX_PASSES budget -- rather than grinding it
+                            # out itself.
+                            ok "$id unblocked by the orchestrator; handing back to a fresh ${AGENT[$id]} worker pass"
+                            rm -f "$TASK_DIR/$id.final-agent"
+                            if run_task_worker "$id" "${AGENT[$id]}" "${WORKTREE_PATH[$id]}" "${TASK_BRANCH[$id]}"; then
+                                [[ -f "$TASK_DIR/$id.final-agent" ]] && AGENT["$id"]="$(cat "$TASK_DIR/$id.final-agent")"
+                                STATUS["$id"]="implemented"
+                                ok "$id ${AGENT[$id]} worker completed after orchestrator hand-back"
+                                break
+                            fi
+                            [[ -f "$TASK_DIR/$id.final-agent" ]] && AGENT["$id"]="$(cat "$TASK_DIR/$id.final-agent")"
+                            warn "$id ${AGENT[$id]} worker failed again even after orchestrator hand-back"
+                            describe_task_failure "$id"
+                            STATUS["$id"]="failed"
+                        elif ((REPAIR_RESULT == 3)); then
+                            # NEEDS_HUMAN_INPUT: not a failure -- deliberately left
+                            # pending your decision rather than either giving up or
+                            # guessing. task_ready()/all_done() never select a
+                            # "needs_input" task, so independent work in this and
+                            # later waves keeps moving; the run only stops once
+                            # nothing else is left to schedule (see the
+                            # "Awaiting your input" check above).
+                            STATUS["$id"]="needs_input"
+                            printf '\n\033[1;36m[input]\033[0m %s needs your input -- see %s\n' "$id" "$RUN_DIR/$id.question.md"
+                            cat "$RUN_DIR/$id.question.md" | sed 's/^/    /'
+                            if [[ -f "$RUN_DIR/$id.proposed-tasks.json" ]]; then
+                                printf '  Proposed follow-up tasks (%s):\n' "$RUN_DIR/$id.proposed-tasks.json"
+                                jq -r '.[] | "    - \(.id): \(.title)"' "$RUN_DIR/$id.proposed-tasks.json" 2>/dev/null
+                            fi
+                            break
+                        else
+                            # Exhausted RALPH_TASK_REPAIR_ATTEMPTS this cycle
+                            # without resolving it at all.
+                            warn "$id could not be repaired by the orchestrator (cycle $REPAIR_CYCLE/$TASK_REPAIR_CYCLES)"
+                            describe_repair_failure "$id"
+                            STATUS["$id"]="failed"
+                        fi
+
+                        ((REPAIR_CYCLE+=1))
+                    done
+                    # Falls out of the loop still "failed" only once
+                    # RALPH_TASK_REPAIR_CYCLES is exhausted -- report clearly and
+                    # let this fall through to the die() below rather than
+                    # retrying indefinitely.
+                done
+                save_state
+            fi
+        fi
+
+        # Serial integration is intentional: all tasks in this wave started from the
+        # same integration HEAD, so independent results are cherry-picked one by one.
+        # Skips anything still "failed" (unrepaired) -- integrate everything that IS
+        # ready rather than throwing away already-good sibling work in this wave.
+        for id in "${BATCH[@]}"; do
+            [[ "${STATUS[$id]}" == "implemented" ]] || continue
+
+            commit="$(cat "$TASK_DIR/$id.worker-commit")"
+            WORKER_COMMIT["$id"]="$commit"
+
+            if ! integrate_task "$id" "$commit"; then
+                STATUS["$id"]="failed"
+                die "Could not integrate $id. See $LOG_DIR/$id-cherry-pick.err"
+            fi
+
+            integrated="$(cat "$TASK_DIR/$id.integrated-commit")"
+            INTEGRATED_COMMIT["$id"]="$integrated"
+            STATUS["$id"]="done"
+            printf '%s\t%s\t%s\t%s\n' "$id" "${AGENT[$id]}" "$commit" "$integrated" >> "$ASSIGNMENTS"
+            ok "$id integrated as ${integrated:0:12}"
+
+            if [[ "$KEEP_WORKTREES" != "1" ]]; then
+                git worktree remove --force "${WORKTREE_PATH[$id]}" >/dev/null 2>&1 || true
+                git branch -D "${TASK_BRANCH[$id]}" >/dev/null 2>&1 || true
+            fi
+        done
+        save_state
+
+        STILL_FAILED_IDS=()
+        for id in "${BATCH[@]}"; do
+            [[ "${STATUS[$id]}" == "failed" ]] && STILL_FAILED_IDS+=("$id")
+        done
+        if ((${#STILL_FAILED_IDS[@]} > 0)); then
+            REPAIR_SUFFIX=""
+            ((TASK_REPAIR_ATTEMPTS > 0)) && REPAIR_SUFFIX=" even after orchestrator repair"
+            die "Task(s) ${STILL_FAILED_IDS[*]} failed${REPAIR_SUFFIX}. Logs and worktrees are under $RUN_DIR. Fix the underlying issue, then RALPH_RESUME=$RUN_DIR to retry the failed/unfinished tasks without redoing what already integrated."
         fi
     done
-    save_state
-
-    STILL_FAILED_IDS=()
-    for id in "${BATCH[@]}"; do
-        [[ "${STATUS[$id]}" == "failed" ]] && STILL_FAILED_IDS+=("$id")
-    done
-    if ((${#STILL_FAILED_IDS[@]} > 0)); then
-        REPAIR_SUFFIX=""
-        ((TASK_REPAIR_ATTEMPTS > 0)) && REPAIR_SUFFIX=" even after orchestrator repair"
-        die "Task(s) ${STILL_FAILED_IDS[*]} failed${REPAIR_SUFFIX}. Logs and worktrees are under $RUN_DIR. Fix the underlying issue, then RALPH_RESUME=$RUN_DIR to retry the failed/unfinished tasks without redoing what already integrated."
-    fi
-done
+}
 
 # JSON schema forced onto Codex's final validation pass: a PASS/WARN/FAIL
 # verdict, a summary, the checks it ran, and any issues found.
@@ -1476,34 +2109,142 @@ EOF
 
 # Independent whole-repo validation pass, run in workspace-write mode so
 # Codex can execute tests/builds (but is not meant to change the implementation).
-printf '\n\033[1mCodex validation\033[0m\n'
-if ! codex_exec workspace-write "$INTEGRATION_WT" "$VALIDATION_PROMPT" "$VALIDATION_JSON" "$VALIDATION_SCHEMA" \
-    "$ORCH_CODEX_MODEL" "$ORCH_CODEX_REASONING_EFFORT" \
-    >"$LOG_DIR/validator.log" 2>&1; then
-    cat "$LOG_DIR/validator.log" >&2
-    die "Codex validation pass failed"
-fi
+# Sets VERDICT. Runs again after each validation rework cycle, so the previous
+# cycle's validation.json is backed up rather than overwritten.
+run_validation() {
+    backup_if_exists "$VALIDATION_JSON"
+    rm -f "$VALIDATION_JSON"
 
-# Validation can use workspace-write so builds/tests can create artifacts. Throw
-# away anything the validator itself changed in this disposable worktree.
-git -C "$INTEGRATION_WT" reset --hard HEAD >/dev/null
-git -C "$INTEGRATION_WT" clean -fd >/dev/null
+    printf '\n\033[1mCodex validation\033[0m\n'
+    if ! codex_exec workspace-write "$INTEGRATION_WT" "$VALIDATION_PROMPT" "$VALIDATION_JSON" "$VALIDATION_SCHEMA" \
+        "$ORCH_CODEX_MODEL" "$ORCH_CODEX_REASONING_EFFORT" \
+        >"$LOG_DIR/validator.log" 2>&1; then
+        cat "$LOG_DIR/validator.log" >&2
+        die "Codex validation pass failed"
+    fi
 
-jq -e '.verdict and .summary and .issues' "$VALIDATION_JSON" >/dev/null || die "Validator returned invalid JSON"
+    # Validation can use workspace-write so builds/tests can create artifacts. Throw
+    # away anything the validator itself changed in this disposable worktree.
+    git -C "$INTEGRATION_WT" reset --hard HEAD >/dev/null
+    git -C "$INTEGRATION_WT" clean -fd >/dev/null
 
-VERDICT="$(jq -r '.verdict' "$VALIDATION_JSON")"
-printf 'Verdict: %s\n' "$VERDICT"
-printf '%s\n' "$(jq -r '.summary' "$VALIDATION_JSON")"
+    jq -e '.verdict and .summary and .issues' "$VALIDATION_JSON" >/dev/null || die "Validator returned invalid JSON"
 
-if [[ "$(jq '.tests_run | length' "$VALIDATION_JSON")" -gt 0 ]]; then
-    printf '\nTests/checks:\n'
-    jq -r '.tests_run[] | "  - " + .' "$VALIDATION_JSON"
-fi
+    VERDICT="$(jq -r '.verdict' "$VALIDATION_JSON")"
+    printf 'Verdict: %s\n' "$VERDICT"
+    printf '%s\n' "$(jq -r '.summary' "$VALIDATION_JSON")"
 
-if [[ "$(jq '.issues | length' "$VALIDATION_JSON")" -gt 0 ]]; then
-    printf '\nIssues:\n'
-    jq -r '.issues[] | "  [\(.severity)] " + (if .task_id then "\(.task_id): " else "" end) + .description + "\n      Fix: " + .suggested_fix' "$VALIDATION_JSON"
-fi
+    if [[ "$(jq '.tests_run | length' "$VALIDATION_JSON")" -gt 0 ]]; then
+        printf '\nTests/checks:\n'
+        jq -r '.tests_run[] | "  - " + .' "$VALIDATION_JSON"
+    fi
+
+    if [[ "$(jq '.issues | length' "$VALIDATION_JSON")" -gt 0 ]]; then
+        printf '\nIssues:\n'
+        jq -r '.issues[] | "  [\(.severity)] " + (if .task_id then "\(.task_id): " else "" end) + .description + "\n      Fix: " + .suggested_fix' "$VALIDATION_JSON"
+    fi
+}
+
+# Turns a FAIL verdict's issues into rework tasks and merges them into the
+# live plan, so a failed validation feeds back into the worker/verify/
+# repair/human-input loop instead of being a dead end (previously the run
+# just printed the verdict and stopped, and resuming it could only
+# re-validate, since every task was already "done"). Deterministic -- no
+# extra agent pass: one task per blamed task id (issues with no/unknown task
+# id share one general task, which runs after the others), carrying the
+# validator's findings plus the blamed task's original acceptance criteria,
+# and keeping the blamed tasks' dependency order. Ids continue V01, V02, ...
+# Low-severity issues alone don't justify a rework task and are left in the
+# report. Returns 1 if there is nothing to queue or the human declines.
+queue_validation_rework() {
+    local rework_file="$RUN_DIR/validation-rework.json"
+    local next_n count answer
+
+    next_n="$(jq -r '[.tasks[].id | select(test("^V[0-9]+$")) | ltrimstr("V") | tonumber] | (max // 0) + 1' "$PLAN_JSON")"
+
+    backup_if_exists "$rework_file"
+    jq -n --slurpfile plan "$PLAN_JSON" --slurpfile val "$VALIDATION_JSON" --argjson start "$next_n" '
+        ($plan[0].tasks | map({key: .id, value: .}) | from_entries) as $by_id
+        | $val[0].summary as $summary
+        | [ $val[0].issues[]
+            | select(.severity != "low")
+            | .task_id = (if (.task_id != null and $by_id[.task_id] != null) then .task_id else "" end) ]
+        | group_by(.task_id)
+        | (map(select(.[0].task_id != "")) + map(select(.[0].task_id == ""))) as $groups
+        | ([ range(0; $groups | length) as $i
+             | { key: $groups[$i][0].task_id,
+                 value: ("V" + (($start + $i) | tostring | if length < 2 then "0" + . else . end)) } ]
+           | from_entries) as $vid
+        | [ $groups[]
+            | . as $g
+            | $g[0].task_id as $tid
+            | $by_id[$tid] as $orig
+            | { id: $vid[$tid],
+                title: (if $tid == "" then "Resolve final validation findings"
+                        else "Rework \($tid): resolve final validation findings" end),
+                description: (
+                    "The final validation pass over the complete integrated implementation returned FAIL. "
+                    + (if $tid == "" then "This task resolves the findings that were not attributed to a single task"
+                       else "This task resolves the findings attributed to task \($tid) (\($orig.title))" end)
+                    + ", working on top of everything already integrated. Fix the actual problems; do not weaken tests, thresholds or checks to make a finding disappear."
+                    + "\n\nValidator summary: " + $summary
+                    + "\n\nFindings to resolve:\n"
+                    + ([ $g[] | "- [\(.severity)] \(.description)\n  Suggested fix: \(.suggested_fix)" ] | join("\n"))
+                    + (if $orig then "\n\nOriginal description of \($tid), for context:\n" + $orig.description else "" end)
+                ),
+                acceptance_criteria: (
+                    [ $g[] | "Validation finding is resolved: " + .description ]
+                    + (if $orig then [ $orig.acceptance_criteria[] | "Still holds on the integrated code (from \($tid)): " + . ] else [] end)
+                ),
+                dependencies: (
+                    if $tid == "" then [ $vid | to_entries[] | select(.key != "") | .value ]
+                    else [ $orig.dependencies[]? | $vid[.] // empty ] end
+                )
+              } ]
+    ' > "$rework_file"
+
+    count="$(jq 'length' "$rework_file")"
+    if ((count == 0)); then
+        log "Validation failed without any medium-or-higher issue to turn into a rework task"
+        return 1
+    fi
+
+    printf '\n\033[1mRework tasks from the failed validation\033[0m\n'
+    jq -r '
+      .[] |
+      "\(.id)  \(.title)" +
+      "\n    Depends: " + (if (.dependencies | length) == 0 then "none" else (.dependencies | join(", ")) end) +
+      "\n" + (.acceptance_criteria | map("      - " + .) | join("\n")) + "\n"
+    ' "$rework_file"
+
+    if [[ "$AUTO_YES" != "1" ]]; then
+        read -r -p "Validation failed. Spawn workers for these $count rework task(s)? [Y/n] " answer || answer="n"
+        case "${answer:-y}" in
+            y|Y|yes|YES) ;;
+            *) log "Declined -- no rework queued"; return 1 ;;
+        esac
+    fi
+
+    merge_new_tasks "" "$rework_file"
+    save_state
+    ok "Queued $count rework task(s) from the failed validation"
+}
+
+# Main loop: run every task, validate the result, and on a FAIL verdict feed
+# the validator's findings back in as rework tasks and go round again, up to
+# RALPH_VALIDATION_REWORK_CYCLES times per invocation (so resuming a run
+# that ended on FAIL gets a fresh allowance).
+VALIDATION_CYCLE=0
+while true; do
+    run_waves
+    run_validation
+
+    [[ "$VERDICT" == "FAIL" ]] || break
+    ((VALIDATION_CYCLE < VALIDATION_REWORK_CYCLES)) || break
+    ((VALIDATION_CYCLE+=1))
+    printf '\n\033[1mValidation rework (cycle %d/%d)\033[0m\n' "$VALIDATION_CYCLE" "$VALIDATION_REWORK_CYCLES"
+    queue_validation_rework || break
+done
 
 # Optional second-opinion review: hand each integrated task's diff to the
 # *other* provider (the one that didn't implement it) and save its review.
@@ -1555,7 +2296,7 @@ EOF
 }
 
 printf '\n'
-read -r -p "Cross-reference each task with the opposite provider? [y/N] " CROSS
+read -r -p "Cross-reference each task with the opposite provider? [y/N] " CROSS || CROSS="n"
 case "${CROSS:-n}" in
     y|Y|yes|YES)
         printf '\n\033[1mCross-reference reviews\033[0m\n'
@@ -1592,7 +2333,7 @@ printf '  Validation:  %s\n' "$VALIDATION_JSON"
 printf '  State/logs:  %s\n' "$RUN_DIR"
 
 if [[ "$VERDICT" == "FAIL" ]]; then
-    warn "Codex validation verdict is FAIL. The integration branch is retained for inspection/rework."
+    warn "Codex validation verdict is FAIL. The integration branch is retained for inspection/rework. RALPH_RESUME=$RUN_DIR validates again and, while it still fails, offers another round of rework tasks."
 elif [[ "$VERDICT" == "WARN" ]]; then
     warn "Codex validation verdict is WARN. Review the reported concerns before merging."
 else

@@ -188,6 +188,24 @@ REMAINING: <specific next actions>
 
 By default each task gets a maximum of two passes.
 
+### Verifying a `STATUS: DONE` claim
+
+```bash
+RALPH_VERIFY_DONE=0 ./ratm.sh -f prompt.md
+```
+
+Default:
+
+```text
+RALPH_VERIFY_DONE=1
+```
+
+A worker saying `STATUS: DONE` is not taken on trust. Workers default to the cheapest tier, and a cheap model will sometimes declare a task finished when it is nowhere near it — one real run integrated an "enforce 80% coverage" task as done at roughly 14% coverage, which also meant the task never reached orchestrator repair or a human at all.
+
+So before a `DONE` claim is believed, the orchestrator-tier agent (Codex, with the usual credit-limit failover to Claude) checks every acceptance criterion in that worktree itself, running the relevant builds and tests rather than reading the worker's summary of them. If the claim holds, the task is committed and integrated as normal. If it doesn't, `.ralph-progress.md` is rewritten to `STATUS: CONTINUE` listing exactly which criteria are unmet and the evidence, and the task carries on like any unfinished one: the next pass works from the real gap, and once passes run out it goes to [orchestrator repair](#orchestrator-repair) with that same list as its diagnosis.
+
+This costs one orchestrator pass per `DONE` claim. Each check is logged to `logs/<id>-verify.log`. If the check itself can't run (both providers unavailable, or an unusable answer), the claim is accepted with a warning rather than blocking the run — the final validation still follows. A `DONE` reported by the orchestrator during repair is not re-checked.
+
 ### When a task fails
 
 If a task exhausts its passes, stalls, or a pass hits a hard CLI error, Ralph Against the Machine prints a per-task diagnosis before stopping the run — no need to go spelunking through a multi-megabyte combined log to find out why:
@@ -218,17 +236,44 @@ RALPH_TASK_REPAIR_ATTEMPTS=1
 
 Before giving up on a failed task, Ralph Against the Machine hands it to the stronger orchestrator-tier agent (Codex by default, same credit-limit failover to Claude as elsewhere) directly in the *same* worktree the worker left behind — carrying over whatever uncommitted progress exists, plus the exact failure diagnosis from `.ralph-progress.md` — rather than writing the whole task off.
 
-The orchestrator's job here is deliberately narrower than the worker's: resolve the actual blocker, then get out of the way — not grind out the rest of the task itself. The repair prompt asks for one of three outcomes:
+The orchestrator's job here is deliberately narrower than the worker's: resolve the actual blocker, then get out of the way — not grind out the rest of the task itself. The repair prompt asks for one of four outcomes:
 
 - **`STATUS: DONE`** — it finished the whole task anyway. Committed exactly like a normal worker pass and integrated in the same run.
 - **`STATUS: UNBLOCKED`** — the blocker is genuinely resolved (comprehensively — if it was a pattern repeated across multiple files, fixed everywhere it was blocking progress, not just one instance) but real implementation work remains. The task is handed back to a **fresh cheap-tier worker pass**, in the same worktree, with a **new `RALPH_MAX_PASSES` budget** — the orchestrator doesn't attempt the remaining acceptance criteria itself.
+- **`STATUS: NEEDS_HUMAN_INPUT`** — this genuinely isn't something more engineering can resolve: an unreachable, ambiguous or conflicting acceptance criterion, a scope or product tradeoff, missing access it has no way to obtain. See [Escalating to a human](#escalating-to-a-human) below.
 - **`STATUS: CONTINUE`** — still stuck. Retried up to `RALPH_TASK_REPAIR_ATTEMPTS` before giving up.
 
-If the orchestrator can't resolve it either, or the worker gets stuck again even after being unblocked, Ralph Against the Machine reports a fresh diagnosis (same format as [When a task fails](#when-a-task-fails), pointed at whichever attempt actually failed) and stops the run rather than retrying indefinitely — genuinely unresolvable problems are surfaced to you, not silently churned on forever.
+A hand-back worker pass that still can't finish doesn't immediately end the run either — it goes back to the orchestrator for another repair round (`RALPH_TASK_REPAIR_CYCLES`, default `2`), now telling it explicitly that it already declared this unblocked once and the follow-up pass still didn't resolve it. That's usually exactly the signal it needs to recognise a `NEEDS_HUMAN_INPUT` situation instead of declaring `UNBLOCKED` again and looping on the same gap (e.g. an 80% coverage target that a single blocker fix was never going to close). Only once `RALPH_TASK_REPAIR_CYCLES` is exhausted does Ralph Against the Machine report a fresh diagnosis (same format as [When a task fails](#when-a-task-fails), pointed at whichever attempt actually failed) and stop the run — genuinely unresolvable problems are surfaced to you, not silently churned on forever.
 
 Sibling tasks in the same wave that succeeded, were repaired, or were unblocked-and-completed are integrated regardless of whether every task in the wave was fixable; only genuinely still-failed tasks stop the run, and by then everything else is already safely integrated.
 
-Set this to `0` to disable and fail a task immediately on the old behaviour instead.
+Set `RALPH_TASK_REPAIR_ATTEMPTS` to `0` to disable repair entirely and fail a task immediately on the old behaviour instead.
+
+### Escalating to a human
+
+When repair reports `STATUS: NEEDS_HUMAN_INPUT`, Ralph Against the Machine doesn't fail the run or guess — it pauses on that task while independent tasks keep going (a paused task is never selected by the scheduler, so it can't block unrelated work; the run only actually stops once nothing else is left to schedule). You'll see a distinct `[input]` tag rather than a red failure, and:
+
+```text
+<run_dir>/<id>.question.md            # the orchestrator's question, summary and options
+<run_dir>/<id>.proposed-tasks.json    # optional: a candidate task breakdown, if it drafted one
+```
+
+Answer by writing your response — approve the proposal, redirect it, add constraints, whatever — into `<run_dir>/<id>.human-answer.md` as plain text, then resume as normal:
+
+```bash
+RALPH_RESUME=<run_dir> ./ratm.sh
+```
+
+On resume, one orchestrator-tier pass turns your answer into exactly one of:
+
+- **New follow-up tasks** — a finalized breakdown (your answer may accept, adjust, or replace the original proposal) is printed and put through **the same confirmation gate as the initial plan** (`Spawn workers for these new tasks? [Y/n]`, honouring `RALPH_AUTO_YES`). If approved, the new tasks are merged into the live plan, wired as dependencies of the original task, and scheduled through the normal wave loop — the original task automatically becomes ready again once they're done.
+- **Direct guidance** — no new tasks needed; your decision is folded into the task's description for its next attempt.
+
+Either way, your decision travels with the task: it is added to the task description for the retry, and shown to the orchestrator if the task ever reaches repair again, so the same question isn't asked twice.
+
+If you resume before answering, Ralph Against the Machine notices immediately and re-pauses without spending anything on another attempt.
+
+Nothing here is ever silently overwritten: before writing a new `<id>.question.md`/`<id>.proposed-tasks.json` (a task escalating again after a further attempt) the existing file is backed up to `<file>.bak-1`, `.bak-2`, and so on, with a log line noting where it went. Once your answer has been turned into a decision, `<id>.human-answer.md` is moved to the next `.bak-N` as well, so a later, different question on the same task waits for a new answer instead of reusing the old one.
 
 ## Dependency waves
 
@@ -288,6 +333,24 @@ Validation returns one of:
 Validation output is stored as structured JSON in the run directory.
 
 A failed validation does **not** destroy the implementation. The integration branch is retained for inspection or further work.
+
+### Rework after a failed validation
+
+```bash
+RALPH_VALIDATION_REWORK_CYCLES=0 ./ratm.sh -f prompt.md
+```
+
+Default:
+
+```text
+RALPH_VALIDATION_REWORK_CYCLES=1
+```
+
+A `FAIL` verdict is not the end of the run. The validator's issues are turned into rework tasks — one per task it blamed (`V01`, `V02`, ...), plus one general task for issues it didn't pin on a single task. Each carries the validator's findings and suggested fixes along with the blamed task's original acceptance criteria, and they keep the blamed tasks' dependency order. Issues marked `low` don't get a rework task on their own; they stay in the report.
+
+The rework tasks are printed and put through the same confirmation gate as the initial plan (`Spawn workers for these N rework task(s)? [Y/n]`, honouring `RALPH_AUTO_YES`). Once approved they run through the normal loop on top of everything already integrated — cheap worker, `DONE` verification, orchestrator repair, and a pause for your input if a finding turns out to need a decision — and then validation runs again. Each earlier `validation.json` is kept as `validation.json.bak-N`.
+
+The limit is per invocation: after the configured number of rework rounds the run reports the verdict as before. Resuming a run that ended on `FAIL` validates again and, if it still fails, offers a fresh round. Set `RALPH_VALIDATION_REWORK_CYCLES=0` to only report the verdict.
 
 ## Cross-reference mode
 
@@ -492,7 +555,9 @@ A run directory contains the generated planning, logging and review state, inclu
 tasks.json
 run-meta.json             # repo/branch/prompt metadata, enables --resume
 state.json                # per-task status/agent/commits, enables --resume
-validation.json
+validation.json           # earlier rounds kept as validation.json.bak-N
+validation-rework.json    # rework tasks generated from a FAIL verdict
+<id>.question.md          # when a task is paused for your input
 assignments.tsv
 logs/
 tasks/
@@ -525,7 +590,9 @@ Ralph Against the Machine deliberately keeps a few boundaries around the agents:
 - Codex runs through its sandboxed non-interactive execution mode.
 - A dirty repository is rejected by default.
 - The original branch is left untouched.
+- A worker's `STATUS: DONE` is checked independently by the orchestrator before the task is integrated.
 - Final validation is independent of the individual implementation passes.
+- A failed validation feeds back in as rework tasks you confirm, rather than ending the run.
 
 It is still an autonomous coding system. Review the resulting branch before merging it into anything important. Ralph Against the Machine can provide two opinions; unfortunately neither agent can be held responsible at the stand-up.
 
