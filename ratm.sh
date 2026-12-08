@@ -5,7 +5,8 @@ set -Eeuo pipefail
 #
 # Flow:
 #   1. Preflight git/jq/codex/claude and authentication.
-#   2. Ask Codex to turn the user prompt into dependency-aware implementation tasks.
+#   2. Ask the orchestrator (Codex by default, see RALPH_ORCHESTRATOR) to turn
+#      the user prompt into dependency-aware implementation tasks.
 #   3. Print the task plan.
 #   4. Run ready tasks in parallel git worktrees, alternating Codex and Claude.
 #   5. Each worker gets fresh-context Ralph passes until it writes STATUS: DONE.
@@ -15,7 +16,7 @@ set -Eeuo pipefail
 #      run pauses on that task (see RALPH_TASK_REPAIR_ATTEMPTS below) without
 #      blocking independent ones.
 #   6. Cherry-pick completed task commits into a temporary integration branch.
-#   7. Ask Codex to validate the complete implementation. A FAIL verdict is
+#   7. Ask the orchestrator to validate the complete implementation. A FAIL verdict is
 #      turned into rework tasks that go back through steps 4-7 (see
 #      RALPH_VALIDATION_REWORK_CYCLES below).
 #   8. Ask whether to cross-reference each task with the opposite provider.
@@ -33,8 +34,9 @@ set -Eeuo pipefail
 #                             .gitignore automatically.
 #   RALPH_AGENT_FAILOVER=1    Fail a task over to the other provider when its
 #                             assigned agent reports a usage/credit/rate limit.
-#                             Also covers the Codex planning pass, which fails
-#                             over to Claude on the same condition. Set to 0
+#                             Also covers every orchestrator pass, which
+#                             fails over to the other provider on the same
+#                             condition (see RALPH_ORCHESTRATOR). Set to 0
 #                             to disable and fail immediately instead.
 #   RALPH_SANDBOX_NETWORK=1   Allow network/local-socket access inside Codex's
 #                             workspace-write sandbox (needed for `dotnet test`
@@ -65,6 +67,17 @@ set -Eeuo pipefail
 #                             Workers default to a cheap/fast tier since they
 #                             run a repetitive fresh-context implementation
 #                             loop rather than anything needing deep judgement.
+#   RALPH_ORCHESTRATOR=codex  Which provider is the orchestrator: codex or
+#                             claude (also --orchestrator <provider>). It
+#                             runs planning, DONE verification, task repair,
+#                             human-answer finalize, integration conflict
+#                             resolution and final validation. The other
+#                             provider is its fallback when it hits a
+#                             usage/credit limit (see RALPH_AGENT_FAILOVER).
+#                             Workers still alternate between both providers
+#                             regardless. Read on every invocation, so a
+#                             resume may use a different orchestrator than
+#                             the run started with.
 #   RALPH_ORCHESTRATOR_CODEX_MODEL, RALPH_ORCHESTRATOR_CODEX_REASONING_EFFORT,
 #   RALPH_ORCHESTRATOR_CLAUDE_MODEL, RALPH_ORCHESTRATOR_CLAUDE_EFFORT
 #                             Same, but for planning/validation/conflict
@@ -145,6 +158,7 @@ set -Eeuo pipefail
 #   ./ratm.sh -f prompt.md
 #   cat prompt.md | ./ratm.sh
 #   ./ratm.sh --resume .ralph/ralph-myrepo-20260101-120000-1234
+#   ./ratm.sh --orchestrator claude -f prompt.md
 
 MAX_WORKERS="${RALPH_MAX_WORKERS:-2}"
 MAX_PASSES="${RALPH_MAX_PASSES:-2}"
@@ -173,6 +187,7 @@ WORKER_CODEX_MODEL="${RALPH_WORKER_CODEX_MODEL:-}"
 WORKER_CODEX_REASONING_EFFORT="${RALPH_WORKER_CODEX_REASONING_EFFORT:-low}"
 WORKER_CLAUDE_MODEL="${RALPH_WORKER_CLAUDE_MODEL:-claude-haiku-4-5-20251001}"
 WORKER_CLAUDE_EFFORT="${RALPH_WORKER_CLAUDE_EFFORT:-low}"
+ORCHESTRATOR="${RALPH_ORCHESTRATOR:-codex}"
 ORCH_CODEX_MODEL="${RALPH_ORCHESTRATOR_CODEX_MODEL:-}"
 ORCH_CODEX_REASONING_EFFORT="${RALPH_ORCHESTRATOR_CODEX_REASONING_EFFORT:-}"
 ORCH_CLAUDE_MODEL="${RALPH_ORCHESTRATOR_CLAUDE_MODEL:-}"
@@ -188,6 +203,7 @@ Usage:
   ratm.sh -f prompt.md
   cat prompt.md | ratm.sh
   ratm.sh --resume <run_dir>
+  ratm.sh --orchestrator codex|claude ...
 
 Environment:
   RALPH_MAX_WORKERS=2
@@ -204,6 +220,7 @@ Environment:
   RALPH_WORKER_CODEX_REASONING_EFFORT=low
   RALPH_WORKER_CLAUDE_MODEL=claude-haiku-4-5-20251001
   RALPH_WORKER_CLAUDE_EFFORT=low
+  RALPH_ORCHESTRATOR=codex
   RALPH_ORCHESTRATOR_CODEX_MODEL=
   RALPH_ORCHESTRATOR_CODEX_REASONING_EFFORT=
   RALPH_ORCHESTRATOR_CLAUDE_MODEL=
@@ -309,6 +326,11 @@ while (($#)); do
             RESUME_RUN_DIR="$2"
             shift 2
             ;;
+        -o|--orchestrator)
+            (($# >= 2)) || die "$1 requires codex or claude"
+            ORCHESTRATOR="$2"
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -349,6 +371,7 @@ is_positive_int "$MAX_PASSES" || die "RALPH_MAX_PASSES must be a positive intege
 is_positive_int "$STALL_LIMIT" || die "RALPH_STALL_LIMIT must be a positive integer"
 [[ "$TASK_REPAIR_ATTEMPTS" =~ ^[0-9]+$ ]] || die "RALPH_TASK_REPAIR_ATTEMPTS must be a non-negative integer"
 is_positive_int "$TASK_REPAIR_CYCLES" || die "RALPH_TASK_REPAIR_CYCLES must be a positive integer"
+[[ "$ORCHESTRATOR" == "codex" || "$ORCHESTRATOR" == "claude" ]] || die "RALPH_ORCHESTRATOR/--orchestrator must be codex or claude"
 [[ "$VERIFY_DONE" == "0" || "$VERIFY_DONE" == "1" ]] || die "RALPH_VERIFY_DONE must be 0 or 1"
 [[ "$VALIDATION_REWORK_CYCLES" =~ ^[0-9]+$ ]] || die "RALPH_VALIDATION_REWORK_CYCLES must be a non-negative integer"
 [[ "${BASH_VERSINFO[0]}" -ge 4 ]] || die "Bash 4+ is required"
@@ -555,10 +578,9 @@ is_credit_limit_error() {
         "$1" 2>/dev/null
 }
 
-# Fallback planner used when Codex's planning pass hits a usage/credit limit
-# (see RALPH_AGENT_FAILOVER), and the same fallback for the other
-# schema-forced orchestrator passes (human-answer finalize, DONE
-# verification). Claude's CLI has no --output-schema equivalent, so the
+# Claude's side of an orchestrator pass (see orch_exec()): used directly
+# when Claude is the orchestrator, and as the fallback when a Codex
+# orchestrator hits a usage/credit limit. Claude's CLI has no --output-schema equivalent, so the
 # schema is appended to the prompt as an instruction instead and the
 # response is trusted to be JSON; a stray markdown code fence (models add
 # these despite being told not to) is stripped before validating it parses.
@@ -586,8 +608,10 @@ plan_with_claude() {
 
     {
         cat "$prompt_file"
-        printf '\n\nReturn ONLY a single JSON object matching this JSON schema exactly. No markdown code fences, no commentary, no surrounding text -- the response must be valid JSON on its own.\n\n'
-        cat "$schema_file"
+        if [[ -n "$schema_file" ]]; then
+            printf '\n\nReturn ONLY a single JSON object matching this JSON schema exactly. No markdown code fences, no commentary, no surrounding text -- the response must be valid JSON on its own.\n\n'
+            cat "$schema_file"
+        fi
     } > "$claude_prompt"
 
     if ! (
@@ -597,13 +621,78 @@ plan_with_claude() {
             "${claude_mode_flags[@]}" \
             "${claude_orch_flags[@]}"
     ) > "$claude_json" 2>&1; then
-        cp "$claude_json" "$log_file"
+        cat "$claude_json" >> "$log_file"
         return 1
     fi
-    cp "$claude_json" "$log_file"
+    cat "$claude_json" >> "$log_file"
+
+    # No schema: a free-text pass (repair, conflict resolution) whose final
+    # message is the output, exactly like Codex's --output-last-message.
+    if [[ -z "$schema_file" ]]; then
+        jq -r '.result // empty' "$claude_json" > "$output_file" 2>/dev/null || true
+        return 0
+    fi
 
     jq -r '.result' "$claude_json" 2>/dev/null | sed -e '/^```/d' > "$output_file"
     jq -e . "$output_file" >/dev/null 2>&1
+}
+
+# Runs one orchestrator pass on a single named provider. mode is "read"
+# (inspect only: Codex read-only sandbox / Claude plan mode) or "work" (may
+# run builds and tests and edit files: Codex workspace-write / Claude with
+# the worker tool set). schema_file may be empty for a free-text pass.
+# Output goes to output_file either way; everything else is appended to
+# log_file.
+orch_run_provider() {
+    local provider="$1" mode="$2" cwd="$3" prompt_file="$4" output_file="$5"
+    local schema_file="$6" log_file="$7" scratch_prefix="$8"
+    local sandbox="read-only" claude_mode="plan"
+
+    if [[ "$mode" == "work" ]]; then
+        sandbox="workspace-write"
+        claude_mode="work"
+    fi
+
+    if [[ "$provider" == "codex" ]]; then
+        codex_exec "$sandbox" "$cwd" "$prompt_file" "$output_file" "$schema_file" \
+            "$ORCH_CODEX_MODEL" "$ORCH_CODEX_REASONING_EFFORT" >>"$log_file" 2>&1
+    else
+        plan_with_claude "$prompt_file" "$schema_file" "$output_file" "$log_file" \
+            "$scratch_prefix" "$cwd" "$claude_mode"
+    fi
+}
+
+# Every orchestrator pass goes through here: run it on the selected
+# orchestrator (RALPH_ORCHESTRATOR), and if that provider reports a
+# usage/credit limit, once more on the other one (RALPH_AGENT_FAILOVER).
+# log_file is truncated first so the limit check only ever sees this call's
+# output. scratch_prefix names Claude's intermediate files and must be
+# unique per caller, since DONE verifications overlap. Sets ORCH_LAST_AGENT
+# to the provider that actually produced the result.
+ORCH_LAST_AGENT=""
+orch_exec() {
+    local mode="$1" cwd="$2" prompt_file="$3" output_file="$4"
+    local schema_file="$5" log_file="$6" scratch_prefix="$7"
+    local fallback="claude"
+
+    [[ "$ORCHESTRATOR" == "claude" ]] && fallback="codex"
+
+    : > "$log_file"
+    rm -f "$output_file"
+    ORCH_LAST_AGENT="$ORCHESTRATOR"
+    if orch_run_provider "$ORCHESTRATOR" "$mode" "$cwd" "$prompt_file" "$output_file" "$schema_file" "$log_file" "$scratch_prefix"; then
+        return 0
+    fi
+
+    if [[ "$AGENT_FAILOVER" == "1" ]] && is_credit_limit_error "$log_file"; then
+        warn "Orchestrator ($ORCHESTRATOR) appears to have hit a usage/credit limit; failing over to $fallback for this pass"
+        printf '\n===== ORCHESTRATOR FAILOVER: %s -> %s =====\n' "$ORCHESTRATOR" "$fallback" >> "$log_file"
+        rm -f "$output_file"
+        ORCH_LAST_AGENT="$fallback"
+        orch_run_provider "$fallback" "$mode" "$cwd" "$prompt_file" "$output_file" "$schema_file" "$log_file" "$scratch_prefix"
+        return
+    fi
+    return 1
 }
 
 # Fingerprint of a worktree's actual code changes since its base commit, used
@@ -725,7 +814,7 @@ cleanup_worktrees() {
 trap cleanup_worktrees EXIT
 
 if [[ -z "$RESUME_RUN_DIR" ]]; then
-    # JSON schema forced onto Codex's planning pass output: a project summary plus
+    # JSON schema forced onto the planning pass output: a project summary plus
     # a dependency-aware list of implementation tasks (id, title, description,
     # acceptance criteria, dependency task IDs).
     cat > "$PLAN_SCHEMA" <<'JSON'
@@ -792,25 +881,15 @@ Planning rules:
 10. Include test changes in the task that owns the behaviour where practical rather than creating a separate test-only task.
 EOF
 
-    # Ask Codex (read-only sandbox: it must not modify the repo while planning)
-    # to inspect the repository and turn the user prompt into structured tasks.
-    log "Generating implementation tasks with Codex"
-    PLANNER_AGENT="codex"
-    if ! codex_exec read-only "$REPO_ROOT" "$PLAN_PROMPT" "$PLAN_JSON" "$PLAN_SCHEMA" \
-        "$ORCH_CODEX_MODEL" "$ORCH_CODEX_REASONING_EFFORT" \
-        >"$LOG_DIR/planner.log" 2>&1; then
-        if [[ "$AGENT_FAILOVER" == "1" ]] && is_credit_limit_error "$LOG_DIR/planner.log"; then
-            warn "Codex planning pass appears to have hit a usage/credit limit; failing over to Claude for planning"
-            PLANNER_AGENT="claude"
-            if ! plan_with_claude "$PLAN_PROMPT" "$PLAN_SCHEMA" "$PLAN_JSON" "$LOG_DIR/planner.log"; then
-                cat "$LOG_DIR/planner.log" >&2
-                die "Codex planning pass hit a usage/credit limit and the Claude planning fallback also failed"
-            fi
-        else
-            cat "$LOG_DIR/planner.log" >&2
-            die "Codex planning pass failed"
-        fi
+    # Ask the orchestrator (read-only: it must not modify the repo while
+    # planning) to inspect the repository and turn the user prompt into
+    # structured tasks.
+    log "Generating implementation tasks with $ORCHESTRATOR"
+    if ! orch_exec read "$REPO_ROOT" "$PLAN_PROMPT" "$PLAN_JSON" "$PLAN_SCHEMA" "$LOG_DIR/planner.log" "$RUN_DIR/plan"; then
+        cat "$LOG_DIR/planner.log" >&2
+        die "Planning pass failed (orchestrator: $ORCHESTRATOR, last tried: $ORCH_LAST_AGENT)"
     fi
+    PLANNER_AGENT="$ORCH_LAST_AGENT"
     ok "Plan generated by $PLANNER_AGENT"
 
     # Sanity-check the planner's output before trusting it to drive scheduling:
@@ -1051,17 +1130,7 @@ Verdict rules:
 Return ONLY data matching the supplied JSON schema.
 EOF
 
-    rm -f "$verify_result"
-    if ! codex_exec workspace-write "$wt" "$verify_prompt" "$verify_result" "$verify_schema" \
-        "$ORCH_CODEX_MODEL" "$ORCH_CODEX_REASONING_EFFORT" \
-        >"$attempt_log" 2>&1; then
-        if [[ "$AGENT_FAILOVER" == "1" ]] && is_credit_limit_error "$attempt_log"; then
-            cat "$attempt_log" >> "$verify_log"
-            warn "$id: Codex DONE verification hit a usage/credit limit; failing over to Claude"
-            plan_with_claude "$verify_prompt" "$verify_schema" "$verify_result" "$attempt_log" \
-                "$TASK_DIR/$id.verify" "$wt" work || true
-        fi
-    fi
+    orch_exec work "$wt" "$verify_prompt" "$verify_result" "$verify_schema" "$attempt_log" "$TASK_DIR/$id.verify" || true
     cat "$attempt_log" >> "$verify_log" 2>/dev/null || true
 
     verdict="$(jq -r '.verdict // empty' "$verify_result" 2>/dev/null || true)"
@@ -1292,7 +1361,7 @@ WORKER
     return 0
 }
 
-# Called when integrate_task()'s cherry-pick hits a conflict. Asks Codex to
+# Called when integrate_task()'s cherry-pick hits a conflict. Asks the orchestrator to
 # resolve it directly in the (disposable) integration worktree, then
 # continues the cherry-pick if the conflict markers are gone.
 resolve_cherry_pick_conflict() {
@@ -1310,10 +1379,8 @@ Do not abort the cherry-pick, commit, push, merge or rebase.
 Resolve files only and run focused checks where practical.
 EOF
 
-    warn "$id cherry-pick conflicted; asking Codex to resolve the integration conflict"
-    if ! codex_exec workspace-write "$INTEGRATION_WT" "$prompt" "$out" "" \
-        "$ORCH_CODEX_MODEL" "$ORCH_CODEX_REASONING_EFFORT" \
-        >>"$LOG_DIR/$id-conflict-resolution.log" 2>&1; then
+    warn "$id cherry-pick conflicted; asking the orchestrator ($ORCHESTRATOR) to resolve the integration conflict"
+    if ! orch_exec work "$INTEGRATION_WT" "$prompt" "$out" "" "$LOG_DIR/$id-conflict-resolution.log" "$TASK_DIR/$id.conflict"; then
         return 1
     fi
 
@@ -1329,7 +1396,7 @@ EOF
 }
 
 # Cherry-pick a completed task's commit onto the shared integration branch,
-# falling back to Codex conflict resolution on failure.
+# falling back to orchestrator conflict resolution on failure.
 integrate_task() {
     local id="$1"
     local commit="$2"
@@ -1408,9 +1475,9 @@ describe_task_failure() {
 # error), hands it to the stronger orchestrator-tier agent directly in the
 # SAME worktree the worker left behind -- carrying over whatever uncommitted
 # progress plus the exact blocker described in .ralph-progress.md -- rather
-# than writing the whole task off. Defaults to Codex, with the same
-# credit-limit failover to Claude used elsewhere (RALPH_AGENT_FAILOVER), for
-# up to RALPH_TASK_REPAIR_ATTEMPTS combined attempts across both providers.
+# than writing the whole task off. Runs on the selected orchestrator, with the same
+# credit-limit failover to the other provider used elsewhere
+# (RALPH_AGENT_FAILOVER), for up to RALPH_TASK_REPAIR_ATTEMPTS attempts.
 # `cycle` (default 1) is which repair+hand-back round this is for this task
 # (see the caller's RALPH_TASK_REPAIR_CYCLES loop) -- passed through so the
 # prompt can recognise "I already unblocked this once and the follow-up
@@ -1454,7 +1521,8 @@ repair_task() {
     local task_md="$wt/.ralph-task.md"
     local repair_prompt="$TASK_DIR/$id.repair-prompt.md"
     local repair_log="$LOG_DIR/$id-repair.log"
-    local title agent attempt repair_out failed_over repeat_cycle_note human_guidance_note
+    local attempt_log="$LOG_DIR/$id-repair.last.log"
+    local title agent attempt repair_out repeat_cycle_note human_guidance_note
 
     [[ -n "$wt" && -d "$wt" ]] || return 1
 
@@ -1540,48 +1608,20 @@ Use STATUS: CONTINUE only if you have NOT resolved the blocker yet and it doesn'
 EOF
 
     : > "$repair_log"
-    agent="codex"
-    failed_over=0
     attempt=1
     while ((attempt <= TASK_REPAIR_ATTEMPTS)); do
-        printf '\n===== REPAIR ATTEMPT %d/%d (%s) =====\n' "$attempt" "$TASK_REPAIR_ATTEMPTS" "$agent" >> "$repair_log"
+        printf '\n===== REPAIR ATTEMPT %d/%d (%s) =====\n' "$attempt" "$TASK_REPAIR_ATTEMPTS" "$ORCHESTRATOR" >> "$repair_log"
 
-        if [[ "$agent" == "codex" ]]; then
-            repair_out="$LOG_DIR/$id-repair-codex-attempt-$attempt.txt"
-            if ! codex_exec workspace-write "$wt" "$repair_prompt" "$repair_out" "" \
-                "$ORCH_CODEX_MODEL" "$ORCH_CODEX_REASONING_EFFORT" \
-                >>"$repair_log" 2>&1; then
-                if [[ "$AGENT_FAILOVER" == "1" ]] && ((! failed_over)) && is_credit_limit_error "$repair_log"; then
-                    warn "$id repair: Codex appears to have hit a usage/credit limit; failing over to Claude"
-                    agent="claude"
-                    failed_over=1
-                    continue
-                fi
-                warn "$id repair attempt $attempt (codex) failed to run; see $repair_log"
-                ((attempt+=1))
-                continue
-            fi
-            cat "$repair_out" >> "$repair_log" 2>/dev/null || true
-        else
-            local -a claude_orch_flags=()
-            [[ -n "$ORCH_CLAUDE_MODEL" ]] && claude_orch_flags+=(--model "$ORCH_CLAUDE_MODEL")
-            [[ -n "$ORCH_CLAUDE_EFFORT" ]] && claude_orch_flags+=(--effort "$ORCH_CLAUDE_EFFORT")
-            repair_out="$LOG_DIR/$id-repair-claude-attempt-$attempt.json"
-            if ! (
-                cd "$wt"
-                claude -p "$(cat "$repair_prompt")" \
-                    --output-format json \
-                    --permission-mode acceptEdits \
-                    --allowedTools Read Write Edit Glob Grep Bash \
-                    "${claude_orch_flags[@]}"
-            ) > "$repair_out" 2>>"$repair_log"; then
-                cat "$repair_out" >> "$repair_log" 2>/dev/null || true
-                warn "$id repair attempt $attempt (claude) failed to run; see $repair_log"
-                ((attempt+=1))
-                continue
-            fi
-            cat "$repair_out" >> "$repair_log" 2>/dev/null || true
+        repair_out="$LOG_DIR/$id-repair-attempt-$attempt.txt"
+        if ! orch_exec work "$wt" "$repair_prompt" "$repair_out" "" "$attempt_log" "$TASK_DIR/$id.repair"; then
+            cat "$attempt_log" >> "$repair_log" 2>/dev/null || true
+            warn "$id repair attempt $attempt ($ORCH_LAST_AGENT) failed to run; see $repair_log"
+            ((attempt+=1))
+            continue
         fi
+        cat "$attempt_log" >> "$repair_log" 2>/dev/null || true
+        cat "$repair_out" >> "$repair_log" 2>/dev/null || true
+        agent="$ORCH_LAST_AGENT"
 
         # repair_task runs synchronously (not backgrounded like
         # run_task_worker), so updating AGENT[$id] directly below is safe and
@@ -1645,7 +1685,7 @@ describe_repair_failure() {
     # See describe_task_failure()'s matching comment: by modification time,
     # not filename version, since repair can also be re-entered across
     # resumes and a stale higher-numbered attempt file could otherwise win.
-    last_attempt="$(ls -t "$LOG_DIR/$id-repair-"*"-attempt-"* 2>/dev/null | head -n1 || true)"
+    last_attempt="$(ls -t "$LOG_DIR/$id-repair-"*"attempt-"* 2>/dev/null | head -n1 || true)"
     if [[ -n "$last_attempt" ]]; then
         printf "  Orchestrator's last reported message (%s):\n" "$last_attempt"
         if [[ "$last_attempt" == *.json ]]; then
@@ -1691,9 +1731,9 @@ task_ready() {
 # or direct guidance for $id to continue with on its next attempt. Schema-
 # forced and read-only (like the planner), not "write your own output file",
 # so there's no risk of the decision pass touching the actual repository
-# while it's just deciding. Falls over to Claude on a Codex credit limit via
-# the same plan_with_claude() helper the planner uses. Writes
-# $TASK_DIR/$id.finalize-result.json; returns 1 if neither Codex nor its
+# while it's just deciding. Fails over to the other provider on a credit limit via
+# orch_exec(), like every other orchestrator pass. Writes
+# $TASK_DIR/$id.finalize-result.json; returns 1 if neither the orchestrator nor its
 # Claude fallback produce a usable decision.
 finalize_human_input() {
     local id="$1"
@@ -1766,19 +1806,9 @@ Decide exactly one of:
 Return ONLY data matching the supplied JSON schema.
 EOF
 
-    if ! codex_exec read-only "$REPO_ROOT" "$finalize_prompt" "$finalize_result" "$finalize_schema" \
-        "$ORCH_CODEX_MODEL" "$ORCH_CODEX_REASONING_EFFORT" \
-        >"$finalize_log" 2>&1; then
-        if [[ "$AGENT_FAILOVER" == "1" ]] && is_credit_limit_error "$finalize_log"; then
-            warn "$id: Codex finalize pass hit a usage/credit limit; failing over to Claude"
-            if ! plan_with_claude "$finalize_prompt" "$finalize_schema" "$finalize_result" "$finalize_log"; then
-                warn "$id: Claude finalize fallback also failed; see $finalize_log"
-                return 1
-            fi
-        else
-            warn "$id: orchestrator finalize pass failed; see $finalize_log"
-            return 1
-        fi
+    if ! orch_exec read "$REPO_ROOT" "$finalize_prompt" "$finalize_result" "$finalize_schema" "$finalize_log" "$TASK_DIR/$id.finalize"; then
+        warn "$id: orchestrator finalize pass failed; see $finalize_log"
+        return 1
     fi
 
     jq -e '.decision' "$finalize_result" >/dev/null 2>&1
@@ -2152,7 +2182,7 @@ run_waves() {
     done
 }
 
-# JSON schema forced onto Codex's final validation pass: a PASS/WARN/FAIL
+# JSON schema forced onto the final validation pass: a PASS/WARN/FAIL
 # verdict, a summary, the checks it ran, and any issues found.
 cat > "$VALIDATION_SCHEMA" <<'JSON'
 {
@@ -2210,19 +2240,17 @@ Return only data matching the supplied JSON schema.
 EOF
 
 # Independent whole-repo validation pass, run in workspace-write mode so
-# Codex can execute tests/builds (but is not meant to change the implementation).
+# the orchestrator can execute tests/builds (but is not meant to change the implementation).
 # Sets VERDICT. Runs again after each validation rework cycle, so the previous
 # cycle's validation.json is backed up rather than overwritten.
 run_validation() {
     backup_if_exists "$VALIDATION_JSON"
     rm -f "$VALIDATION_JSON"
 
-    printf '\n\033[1mCodex validation\033[0m\n'
-    if ! codex_exec workspace-write "$INTEGRATION_WT" "$VALIDATION_PROMPT" "$VALIDATION_JSON" "$VALIDATION_SCHEMA" \
-        "$ORCH_CODEX_MODEL" "$ORCH_CODEX_REASONING_EFFORT" \
-        >"$LOG_DIR/validator.log" 2>&1; then
+    printf '\n\033[1mValidation (%s)\033[0m\n' "$ORCHESTRATOR"
+    if ! orch_exec work "$INTEGRATION_WT" "$VALIDATION_PROMPT" "$VALIDATION_JSON" "$VALIDATION_SCHEMA" "$LOG_DIR/validator.log" "$RUN_DIR/validation"; then
         cat "$LOG_DIR/validator.log" >&2
-        die "Codex validation pass failed"
+        die "Validation pass failed (orchestrator: $ORCHESTRATOR, last tried: $ORCH_LAST_AGENT)"
     fi
 
     # Validation can use workspace-write so builds/tests can create artifacts. Throw
@@ -2435,9 +2463,9 @@ printf '  Validation:  %s\n' "$VALIDATION_JSON"
 printf '  State/logs:  %s\n' "$RUN_DIR"
 
 if [[ "$VERDICT" == "FAIL" ]]; then
-    warn "Codex validation verdict is FAIL. The integration branch is retained for inspection/rework. RALPH_RESUME=$RUN_DIR validates again and, while it still fails, offers another round of rework tasks."
+    warn "Validation verdict is FAIL. The integration branch is retained for inspection/rework. RALPH_RESUME=$RUN_DIR validates again and, while it still fails, offers another round of rework tasks."
 elif [[ "$VERDICT" == "WARN" ]]; then
-    warn "Codex validation verdict is WARN. Review the reported concerns before merging."
+    warn "Validation verdict is WARN. Review the reported concerns before merging."
 else
-    ok "Codex validation passed"
+    ok "Validation passed"
 fi

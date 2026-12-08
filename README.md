@@ -461,6 +461,25 @@ Each task can fail over at most once, so a task never bounces back and forth bet
 
 The same check covers the Codex planning pass: if it looks like Codex hit a usage/credit/rate limit before ever producing a plan, Ralph Against the Machine asks Claude to plan instead, appending the plan JSON schema to the planning prompt as an instruction (Claude's CLI has no `--output-schema` equivalent) rather than failing the run outright.
 
+### Choosing the orchestrator
+
+```bash
+./ratm.sh --orchestrator claude -f prompt.md
+RALPH_ORCHESTRATOR=claude ./ratm.sh -f prompt.md
+```
+
+Default:
+
+```text
+RALPH_ORCHESTRATOR=codex
+```
+
+The orchestrator is the provider that does the thinking around the workers: planning, checking `STATUS: DONE` claims, repairing stuck tasks, turning your answers into decisions, resolving integration conflicts and the final validation. Wherever this README says Codex plans or validates, read "the orchestrator" — Codex is only the default.
+
+Set it to `claude` to have Claude do all of that instead. The other provider becomes the fallback: if the orchestrator reports a usage or credit limit, that one pass is run on the other provider (see [Agent failover](#agent-failover-on-creditusage-limits)). Workers are unaffected and still alternate between Codex and Claude.
+
+The setting is read on every invocation rather than stored with the run, so you can resume a run with a different orchestrator than it started with — useful when one provider has run out of quota. Both CLIs are still required either way.
+
 ### Worker vs orchestrator model/effort
 
 ```bash
