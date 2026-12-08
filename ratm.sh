@@ -80,11 +80,15 @@ set -Eeuo pipefail
 #                             the run started with.
 #   RALPH_ORCHESTRATOR_CODEX_MODEL, RALPH_ORCHESTRATOR_CODEX_REASONING_EFFORT,
 #   RALPH_ORCHESTRATOR_CLAUDE_MODEL, RALPH_ORCHESTRATOR_CLAUDE_EFFORT
-#                             Same, but for planning/validation/conflict
-#                             resolution/cross-reference review. Empty by
-#                             default (whatever each CLI is already configured
-#                             to use) since these passes benefit from a
-#                             stronger tier than the workers.
+#                             Same, but for the orchestrator's passes and
+#                             cross-reference review. These default to the
+#                             strongest tier: Claude model "fable" (the
+#                             CLI's alias for its latest top model) at
+#                             effort high, and Codex's configured model at
+#                             reasoning effort high (Codex has no "latest
+#                             best" alias to name). Set any of them to an
+#                             empty string to use whatever that CLI is
+#                             configured with instead.
 #   RALPH_TASK_REPAIR_ATTEMPTS=1
 #                             When a task fails (exhausts its passes, stalls,
 #                             or hits a hard CLI error), hand it to the
@@ -179,19 +183,20 @@ VALIDATION_REWORK_CYCLES="${RALPH_VALIDATION_REWORK_CYCLES:-1}"
 
 # Ralph-loop worker passes default to a cheap/fast tier (a repetitive,
 # fresh-context implementation loop doesn't need deep judgement).
-# Orchestration passes (planning/validation/conflict-resolution/cross-
-# reference) default to empty, i.e. whatever each CLI is already configured
-# to use, since those benefit from the stronger tier. Both ends are
-# independently overridable.
+# Orchestration passes (planning/validation/repair/verification/conflict-
+# resolution/cross-reference) default to the strongest tier at high effort.
+# Both ends are independently overridable.
 WORKER_CODEX_MODEL="${RALPH_WORKER_CODEX_MODEL:-}"
 WORKER_CODEX_REASONING_EFFORT="${RALPH_WORKER_CODEX_REASONING_EFFORT:-low}"
 WORKER_CLAUDE_MODEL="${RALPH_WORKER_CLAUDE_MODEL:-claude-haiku-4-5-20251001}"
 WORKER_CLAUDE_EFFORT="${RALPH_WORKER_CLAUDE_EFFORT:-low}"
 ORCHESTRATOR="${RALPH_ORCHESTRATOR:-codex}"
-ORCH_CODEX_MODEL="${RALPH_ORCHESTRATOR_CODEX_MODEL:-}"
-ORCH_CODEX_REASONING_EFFORT="${RALPH_ORCHESTRATOR_CODEX_REASONING_EFFORT:-}"
-ORCH_CLAUDE_MODEL="${RALPH_ORCHESTRATOR_CLAUDE_MODEL:-}"
-ORCH_CLAUDE_EFFORT="${RALPH_ORCHESTRATOR_CLAUDE_EFFORT:-}"
+# "-" rather than ":-" so that an explicitly empty value is respected: it
+# means "use whatever the CLI is configured with", not "use the default".
+ORCH_CODEX_MODEL="${RALPH_ORCHESTRATOR_CODEX_MODEL-}"
+ORCH_CODEX_REASONING_EFFORT="${RALPH_ORCHESTRATOR_CODEX_REASONING_EFFORT-high}"
+ORCH_CLAUDE_MODEL="${RALPH_ORCHESTRATOR_CLAUDE_MODEL-fable}"
+ORCH_CLAUDE_EFFORT="${RALPH_ORCHESTRATOR_CLAUDE_EFFORT-high}"
 
 PROMPT_FILE=""
 USER_PROMPT=""
@@ -222,9 +227,9 @@ Environment:
   RALPH_WORKER_CLAUDE_EFFORT=low
   RALPH_ORCHESTRATOR=codex
   RALPH_ORCHESTRATOR_CODEX_MODEL=
-  RALPH_ORCHESTRATOR_CODEX_REASONING_EFFORT=
-  RALPH_ORCHESTRATOR_CLAUDE_MODEL=
-  RALPH_ORCHESTRATOR_CLAUDE_EFFORT=
+  RALPH_ORCHESTRATOR_CODEX_REASONING_EFFORT=high
+  RALPH_ORCHESTRATOR_CLAUDE_MODEL=fable
+  RALPH_ORCHESTRATOR_CLAUDE_EFFORT=high
   RALPH_TASK_REPAIR_ATTEMPTS=1
   RALPH_TASK_REPAIR_CYCLES=2
   RALPH_VERIFY_DONE=1

@@ -496,12 +496,14 @@ RALPH_WORKER_CODEX_REASONING_EFFORT=low
 RALPH_WORKER_CLAUDE_MODEL=claude-haiku-4-5-20251001
 RALPH_WORKER_CLAUDE_EFFORT=low
 RALPH_ORCHESTRATOR_CODEX_MODEL=                  (whatever the codex CLI has configured)
-RALPH_ORCHESTRATOR_CODEX_REASONING_EFFORT=       (whatever the codex CLI has configured)
-RALPH_ORCHESTRATOR_CLAUDE_MODEL=                 (whatever claude has configured)
-RALPH_ORCHESTRATOR_CLAUDE_EFFORT=                (whatever claude has configured)
+RALPH_ORCHESTRATOR_CODEX_REASONING_EFFORT=high
+RALPH_ORCHESTRATOR_CLAUDE_MODEL=fable            (claude's alias for its latest top model)
+RALPH_ORCHESTRATOR_CLAUDE_EFFORT=high
 ```
 
-The Ralph-loop worker passes (the actual implementation loop for each task) are a repetitive, fresh-context execution loop rather than something that needs deep judgement, so they default to a cheap/fast tier. Orchestration passes — planning, final validation, cherry-pick conflict resolution and cross-reference review — default to empty, i.e. whatever each CLI is already configured to use, since those benefit from a stronger model.
+The orchestrator defaults to the strongest tier at high effort. For Claude that is the `fable` alias, which follows the latest model of that family. Codex has no equivalent alias, so its model is left to whatever the Codex CLI is configured with and only the reasoning effort is raised. To fall back to a CLI's own configuration for any orchestrator setting, set it to an empty string, for example `RALPH_ORCHESTRATOR_CLAUDE_MODEL= ./ratm.sh ...`.
+
+The Ralph-loop worker passes (the actual implementation loop for each task) are a repetitive, fresh-context execution loop rather than something that needs deep judgement, so they default to a cheap/fast tier. Orchestration passes — planning, final validation, cherry-pick conflict resolution and cross-reference review — default to the strongest tier at high effort, since those benefit from a stronger model.
 
 Both ends are overridable independently: turn workers down further, turn the orchestrator up, or both, without one implying the other. `RALPH_WORKER_CODEX_MODEL`/`RALPH_ORCHESTRATOR_CODEX_MODEL` map to Codex's `-m/--model`; the `*_REASONING_EFFORT`/`*_EFFORT` variants map to Codex's `model_reasoning_effort` config override and Claude's `--effort` flag respectively.
 
