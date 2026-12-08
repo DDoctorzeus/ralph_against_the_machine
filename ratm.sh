@@ -148,6 +148,17 @@ set -Eeuo pipefail
 #                             then wired as dependencies of the original
 #                             task) or direct guidance folded into that
 #                             task's next attempt.
+#   RALPH_COMMIT_MESSAGES=1   Before committing a finished task, the
+#                             orchestrator reads the task's diff and writes
+#                             the commit message: "<TICKET>: <Title>", a
+#                             blank line, then a detailed description. The
+#                             ticket prefix is left off when there is none.
+#                             0 skips that pass and uses the task title with
+#                             its acceptance criteria as the description.
+#   RALPH_TICKET              Ticket key for commit subjects (e.g. NSU-66).
+#                             Defaults to the key the planner found in the
+#                             request; set it to override, or for runs
+#                             planned before the planner recorded one.
 #   RALPH_VERIFY_DONE=1       Before a worker's STATUS: DONE is believed, the
 #                             orchestrator-tier agent independently checks
 #                             every acceptance criterion in that worktree
@@ -193,6 +204,8 @@ RESUME_RUN_DIR="${RALPH_RESUME:-}"
 TASK_REPAIR_ATTEMPTS="${RALPH_TASK_REPAIR_ATTEMPTS:-1}"
 TASK_REPAIR_CYCLES="${RALPH_TASK_REPAIR_CYCLES:-2}"
 VERIFY_DONE="${RALPH_VERIFY_DONE:-1}"
+COMMIT_MESSAGES="${RALPH_COMMIT_MESSAGES:-1}"
+TICKET_OVERRIDE="${RALPH_TICKET:-}"
 VALIDATION_REWORK_CYCLES="${RALPH_VALIDATION_REWORK_CYCLES:-1}"
 
 # Ralph-loop worker passes default to a cheap/fast tier (a repetitive,
@@ -251,6 +264,8 @@ Environment:
   RALPH_TASK_REPAIR_ATTEMPTS=1
   RALPH_TASK_REPAIR_CYCLES=2
   RALPH_VERIFY_DONE=1
+  RALPH_COMMIT_MESSAGES=1
+  RALPH_TICKET=<key from the request>
   RALPH_VALIDATION_REWORK_CYCLES=1
 USAGE
 }
@@ -396,6 +411,8 @@ is_positive_int "$STALL_LIMIT" || die "RALPH_STALL_LIMIT must be a positive inte
 is_positive_int "$TASK_REPAIR_CYCLES" || die "RALPH_TASK_REPAIR_CYCLES must be a positive integer"
 [[ "$ORCHESTRATOR" == "codex" || "$ORCHESTRATOR" == "claude" ]] || die "RALPH_ORCHESTRATOR/--orchestrator must be codex or claude"
 [[ "$VERIFY_DONE" == "0" || "$VERIFY_DONE" == "1" ]] || die "RALPH_VERIFY_DONE must be 0 or 1"
+[[ "$COMMIT_MESSAGES" == "0" || "$COMMIT_MESSAGES" == "1" ]] || die "RALPH_COMMIT_MESSAGES must be 0 or 1"
+[[ -z "$TICKET_OVERRIDE" || "$TICKET_OVERRIDE" =~ ^[A-Z][A-Z0-9]*-[0-9]+$ ]] || die "RALPH_TICKET must look like ABC-123"
 [[ "$VALIDATION_REWORK_CYCLES" =~ ^[0-9]+$ ]] || die "RALPH_VALIDATION_REWORK_CYCLES must be a non-negative integer"
 [[ "${BASH_VERSINFO[0]}" -ge 4 ]] || die "Bash 4+ is required"
 if ((${#ORCH_CLAUDE_TOOLS[@]} > 0)) && [[ "$ORCHESTRATOR" != "claude" ]]; then
@@ -856,6 +873,7 @@ if [[ -z "$RESUME_RUN_DIR" ]]; then
   "additionalProperties": false,
   "properties": {
     "project_summary": { "type": "string", "minLength": 1 },
+    "ticket": { "type": "string" },
     "tasks": {
       "type": "array",
       "minItems": 1,
@@ -881,7 +899,7 @@ if [[ -z "$RESUME_RUN_DIR" ]]; then
       }
     }
   },
-  "required": ["project_summary", "tasks"]
+  "required": ["project_summary", "ticket", "tasks"]
 }
 JSON
 
@@ -913,6 +931,7 @@ Planning rules:
 10. Include test changes in the task that owns the behaviour where practical rather than creating a separate test-only task.
 11. If the request refers to something outside the repository (a ticket, an issue key, a document, a link), read it with the tools you have before planning. Workers cannot open it: copy every requirement, constraint and acceptance detail a worker needs into the task descriptions and acceptance criteria, and name the source (e.g. the ticket key) in project_summary.
 12. If the request depends on such a reference and you cannot read it, do not guess at its contents. Return a single placeholder task and start project_summary with the exact text "UNREADABLE REFERENCE:" followed by what you could not read and why.
+13. Set "ticket" to the issue key the request is about (for example NSU-66, taken from a Jira link or a key in the request), or to an empty string if there is none. It prefixes the commit messages.
 EOF
 
     # Ask the orchestrator (read-only: it must not modify the repo while
@@ -1407,28 +1426,122 @@ WORKER
 
     rm -f "$task_md" "$progress"
 
-    commit_task_work "$id" "$wt" "ralph($id): $title" "$task_log" || return 1
+    commit_task_work "$id" "$wt" "$task_log" || return 1
     return 0
 }
 
-# Commits a finished task's worktree as the task's worker commit.
+# Ticket key for commit subjects: RALPH_TICKET, else what the planner
+# recorded in tasks.json (plans from before the "ticket" field have none).
+run_ticket() {
+    local t="$TICKET_OVERRIDE"
+    [[ -n "$t" ]] || t="$(jq -r '.ticket // ""' "$PLAN_JSON" 2>/dev/null || true)"
+    [[ "$t" =~ ^[A-Z][A-Z0-9]*-[0-9]+$ ]] && printf '%s' "$t"
+    return 0
+}
+
+# Writes the commit message for a task's staged changes to $3:
+#   <TICKET>: <Title>      (just "<Title>" when the run has no ticket)
+#   <blank line>
+#   <detailed description>
+# The orchestrator writes title and description from the staged diff
+# (RALPH_COMMIT_MESSAGES=1); if that is off or the pass fails, the task's
+# own title and acceptance criteria are used instead, so committing never
+# depends on this pass.
+write_commit_message() {
+    local id="$1" wt="$2" msg_file="$3"
+    local task_json="$TASK_DIR/$id.json"
+    local prompt="$TASK_DIR/$id.commit-message-prompt.md"
+    local schema="$TASK_DIR/$id.commit-message-schema.json"
+    local result="$TASK_DIR/$id.commit-message-result.json"
+    local log_file="$LOG_DIR/$id-commit-message.log"
+    local ticket title body
+
+    ticket="$(run_ticket)"
+    title="$(jq -r '.title' "$task_json")"
+    body="$(jq -r '.acceptance_criteria | map("- " + .) | join("\n")' "$task_json")"
+
+    if [[ "$COMMIT_MESSAGES" == "1" ]]; then
+        cat > "$schema" <<'JSON'
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "title": { "type": "string", "minLength": 1 },
+    "body": { "type": "string", "minLength": 1 }
+  },
+  "required": ["title", "body"]
+}
+JSON
+        {
+            cat <<EOF
+Write the git commit message for the change below. Do not run commands or modify anything: everything you need is in this prompt.
+
+## The task this change implements
+
+$(jq -r '"### " + .title + "\n\n" + .description' "$task_json")
+
+## Files changed (git diff --cached --stat)
+
+$(git -C "$wt" diff --cached --stat=120 2>/dev/null || true)
+
+## The change (lockfiles omitted; truncated if very large)
+
+$( { git -C "$wt" diff --cached -- . ':(exclude)*.lock' ':(exclude)*-lock.json' ':(exclude)*-lock.yaml' ':(exclude)*.lockb' ':(exclude)packages.lock.json' 2>/dev/null || true; } | head -c 60000)
+
+## Message rules
+
+- "title": one line, imperative mood, at most 72 characters, no trailing full stop, saying what the change does (for example "Upgrade to Next.js 16 and React 19"). Do not include a ticket key, task id or type prefix; the orchestrator adds the ticket key.
+- "body": a detailed description for a reviewer. Start with one or two sentences on why the change was made, then a "- " bullet list of the concrete changes (packages and versions, files or behaviour changed, tests added). Wrap lines at 72 characters. Describe only what is in the diff.
+- Never include secret values, tokens or credentials; names only.
+- Do not mention Ralph, the orchestrator, workers, AI or task ids.
+
+Return ONLY data matching the supplied JSON schema.
+EOF
+        } > "$prompt"
+
+        if orch_exec read "$wt" "$prompt" "$result" "$schema" "$log_file" "$TASK_DIR/$id.commit-message" &&
+            jq -e '(.title | type == "string" and length > 0) and (.body | type == "string" and length > 0)' "$result" >/dev/null 2>&1; then
+            title="$(jq -r '.title' "$result")"
+            body="$(jq -r '.body' "$result")"
+        else
+            warn "$id: could not get a commit message from the orchestrator; using the task title (see $log_file)"
+        fi
+    fi
+
+    # One line, and no ticket prefix of its own (it is added just below).
+    title="$(printf '%s' "$title" | tr '\n\r' '  ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//; s/^[A-Z][A-Z0-9]*-[0-9]+: *//')"
+    [[ -n "$title" ]] || title="Task $id"
+    [[ -n "$body" ]] || body="(no description)"
+    [[ -n "$ticket" ]] && title="$ticket: $title"
+    printf '%s\n\n%s\n' "$title" "$body" > "$msg_file"
+}
+
+# Commits a finished task's worktree as the task's worker commit, with the
+# message from write_commit_message().
 # --no-verify: these are Ralph's internal commits on a throwaway task branch,
-# so the repo's own hooks (husky/commitlint/lint-staged, which reject the
-# "ralph(Txx): ..." message and can fail on worktree tooling) must not block
-# them; they only reach the ralph/<run_id> integration branch, which a
+# so the repo's own hooks (husky/commitlint/lint-staged, which can reject
+# the "TICKET: Title" message and can fail on worktree tooling) must not
+# block them; they only reach the ralph/<run_id> integration branch, which a
 # human reviews before merging. The callers run in `if`/`||` context where set -e is off, so a
 # failed commit is checked explicitly: otherwise HEAD would still be the base
 # commit and an empty change would be recorded and integrated as success.
 commit_task_work() {
-    local id="$1" wt="$2" msg="$3" log_file="$4"
-    local before after err
+    local id="$1" wt="$2" log_file="$3"
+    local before after err msg_file="$TASK_DIR/$id.commit-message.txt"
     before="$(git -C "$wt" rev-parse HEAD)"
     err="$(mktemp)"
-    if ! git -C "$wt" add -A 2>"$err" ||
-        ! git -C "$wt" \
+    if ! git -C "$wt" add -A 2>"$err"; then
+        { printf '\n===== COMMIT FAILED for %s =====\n' "$id"; cat "$err"; } >> "$log_file" 2>/dev/null || true
+        warn "$id: staging the finished work failed: $(head -n 3 "$err" | tr '\n' ' ')(see $log_file)"
+        rm -f "$err"
+        return 1
+    fi
+    write_commit_message "$id" "$wt" "$msg_file"
+    if ! git -C "$wt" \
             -c user.name='Ralph Orchestrator' \
             -c user.email='ralph@localhost' \
-            commit --no-verify --allow-empty -m "$msg" >/dev/null 2>>"$err"; then
+            commit --no-verify --allow-empty --cleanup=whitespace -F "$msg_file" >/dev/null 2>>"$err"; then
         { printf '\n===== COMMIT FAILED for %s =====\n' "$id"; cat "$err"; } >> "$log_file" 2>/dev/null || true
         warn "$id: committing the finished work failed: $(head -n 3 "$err" | tr '\n' ' ')(see $log_file)"
         rm -f "$err"
@@ -1710,7 +1823,7 @@ EOF
         # keeps assignments.tsv/cross-reference attribution accurate.
         if grep -qx 'STATUS: DONE' "$progress"; then
             rm -f "$task_md" "$progress"
-            commit_task_work "$id" "$wt" "ralph($id): $title (repaired by orchestrator)" "$repair_log" || return 1
+            commit_task_work "$id" "$wt" "$repair_log" || return 1
             AGENT["$id"]="$agent"
             return 0
         elif grep -qx 'STATUS: UNBLOCKED' "$progress"; then

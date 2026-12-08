@@ -206,6 +206,36 @@ So before a `DONE` claim is believed, the orchestrator-tier agent (Codex, with t
 
 This costs one orchestrator pass per `DONE` claim. Each check is logged to `logs/<id>-verify.log`. If the check itself can't run (both providers unavailable, or an unusable answer), the claim is accepted with a warning rather than blocking the run — the final validation still follows. A `DONE` reported by the orchestrator during repair is not re-checked.
 
+### Commit messages
+
+```bash
+RALPH_TICKET=NSU-66 ./ratm.sh -f prompt.md     # override the ticket key
+RALPH_COMMIT_MESSAGES=0 ./ratm.sh -f prompt.md # skip the message pass
+```
+
+Defaults:
+
+```text
+RALPH_COMMIT_MESSAGES=1
+RALPH_TICKET=<the key the planner found in the request>
+```
+
+Each finished task is committed with a message in this shape:
+
+```text
+NSU-66: Upgrade to Next.js 16.4.6 and React 19
+
+Next.js 14 is end of life. Move the site to Next.js 16.4.6 and React 19.
+
+- next, @next/third-parties 16.4.6; react and react-dom ^19.3.1
+- Rename src/middleware.ts to src/proxy.ts (the Next 16 name)
+- ...
+```
+
+The planner records the ticket key the request refers to (for example from a Jira link) in `tasks.json`; with no ticket the subject is just the title. Just before committing, the orchestrator reads the task's staged diff and writes the title and description; its log is `logs/<id>-commit-message.log`. If that pass fails, or `RALPH_COMMIT_MESSAGES=0`, the task's own title is used with its acceptance criteria as the description, so committing never waits on it. Runs planned before the ticket was recorded get no prefix unless `RALPH_TICKET` is set when resuming.
+
+These commits skip the repository's git hooks (`--no-verify`), so commitlint rules such as an allowed type list do not block them.
+
 ### When a task fails
 
 If a task exhausts its passes, stalls, or a pass hits a hard CLI error, Ralph Against the Machine prints a per-task diagnosis before stopping the run — no need to go spelunking through a multi-megabyte combined log to find out why:
