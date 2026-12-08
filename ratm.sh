@@ -89,6 +89,20 @@ set -Eeuo pipefail
 #                             best" alias to name). Set any of them to an
 #                             empty string to use whatever that CLI is
 #                             configured with instead.
+#   RALPH_ORCHESTRATOR_CLAUDE_TOOLS
+#                             Extra tools the Claude orchestrator may use,
+#                             space or comma separated -- typically connector
+#                             (MCP) tools so the planner can read the ticket
+#                             or document a prompt refers to, e.g.
+#                             "mcp__claude_ai_Atlassian_MCP__getJiraIssue".
+#                             A bare server name ("mcp__claude_ai_Atlassian_MCP")
+#                             allows every tool on that server, including
+#                             ones that write, so prefer naming the read
+#                             tools. The connector must already be signed in
+#                             for Claude Code (/mcp). Applies to every Claude
+#                             orchestrator pass; workers never get these, so
+#                             the planner copies what they need into the
+#                             tasks. Has no effect on Codex passes.
 #   RALPH_TASK_REPAIR_ATTEMPTS=1
 #                             When a task fails (exhausts its passes, stalls,
 #                             or hits a hard CLI error), hand it to the
@@ -197,6 +211,9 @@ ORCH_CODEX_MODEL="${RALPH_ORCHESTRATOR_CODEX_MODEL-}"
 ORCH_CODEX_REASONING_EFFORT="${RALPH_ORCHESTRATOR_CODEX_REASONING_EFFORT-high}"
 ORCH_CLAUDE_MODEL="${RALPH_ORCHESTRATOR_CLAUDE_MODEL-fable}"
 ORCH_CLAUDE_EFFORT="${RALPH_ORCHESTRATOR_CLAUDE_EFFORT-high}"
+# Split on spaces/commas into an array of extra allowed tool names.
+ORCH_CLAUDE_TOOLS=()
+read -r -a ORCH_CLAUDE_TOOLS <<< "$(printf '%s' "${RALPH_ORCHESTRATOR_CLAUDE_TOOLS:-}" | tr ',\n' '  ')" || true
 
 PROMPT_FILE=""
 USER_PROMPT=""
@@ -230,6 +247,7 @@ Environment:
   RALPH_ORCHESTRATOR_CODEX_REASONING_EFFORT=high
   RALPH_ORCHESTRATOR_CLAUDE_MODEL=fable
   RALPH_ORCHESTRATOR_CLAUDE_EFFORT=high
+  RALPH_ORCHESTRATOR_CLAUDE_TOOLS=
   RALPH_TASK_REPAIR_ATTEMPTS=1
   RALPH_TASK_REPAIR_CYCLES=2
   RALPH_VERIFY_DONE=1
@@ -380,6 +398,9 @@ is_positive_int "$TASK_REPAIR_CYCLES" || die "RALPH_TASK_REPAIR_CYCLES must be a
 [[ "$VERIFY_DONE" == "0" || "$VERIFY_DONE" == "1" ]] || die "RALPH_VERIFY_DONE must be 0 or 1"
 [[ "$VALIDATION_REWORK_CYCLES" =~ ^[0-9]+$ ]] || die "RALPH_VALIDATION_REWORK_CYCLES must be a non-negative integer"
 [[ "${BASH_VERSINFO[0]}" -ge 4 ]] || die "Bash 4+ is required"
+if ((${#ORCH_CLAUDE_TOOLS[@]} > 0)) && [[ "$ORCHESTRATOR" != "claude" ]]; then
+    warn "RALPH_ORCHESTRATOR_CLAUDE_TOOLS is set but the orchestrator is $ORCHESTRATOR: Codex passes cannot use those tools. Use RALPH_ORCHESTRATOR=claude if the planner needs them."
+fi
 
 for cmd in git jq codex claude; do
     require_cmd "$cmd"
@@ -607,6 +628,12 @@ plan_with_claude() {
     local -a claude_mode_flags=(--permission-mode plan)
 
     [[ "$mode" == "work" ]] && claude_mode_flags=(--permission-mode acceptEdits --allowedTools Read Write Edit Glob Grep Bash)
+    # Extra orchestrator-only tools (RALPH_ORCHESTRATOR_CLAUDE_TOOLS), e.g. a
+    # ticket connector. In plan mode there is no allow-list yet, so start one.
+    if ((${#ORCH_CLAUDE_TOOLS[@]} > 0)); then
+        [[ "$mode" == "work" ]] || claude_mode_flags+=(--allowedTools)
+        claude_mode_flags+=("${ORCH_CLAUDE_TOOLS[@]}")
+    fi
 
     [[ -n "$ORCH_CLAUDE_MODEL" ]] && claude_orch_flags+=(--model "$ORCH_CLAUDE_MODEL")
     [[ -n "$ORCH_CLAUDE_EFFORT" ]] && claude_orch_flags+=(--effort "$ORCH_CLAUDE_EFFORT")
@@ -884,6 +911,8 @@ Planning rules:
 8. Do not include git merge/cherry-pick/release tasks; the orchestrator handles integration.
 9. Do not assign agents. The orchestrator balances Codex and Claude.
 10. Include test changes in the task that owns the behaviour where practical rather than creating a separate test-only task.
+11. If the request refers to something outside the repository (a ticket, an issue key, a document, a link), read it with the tools you have before planning. Workers cannot open it: copy every requirement, constraint and acceptance detail a worker needs into the task descriptions and acceptance criteria, and name the source (e.g. the ticket key) in project_summary.
+12. If the request depends on such a reference and you cannot read it, do not guess at its contents. Return a single placeholder task and start project_summary with the exact text "UNREADABLE REFERENCE:" followed by what you could not read and why.
 EOF
 
     # Ask the orchestrator (read-only: it must not modify the repo while
@@ -901,6 +930,13 @@ EOF
     # well-formed JSON, at least one task, no duplicate/unknown/self-referential
     # dependency IDs.
     jq -e '.project_summary | type == "string"' "$PLAN_JSON" >/dev/null || die "Planner returned invalid JSON"
+
+    # Planning rule 12: the request leaned on a ticket/document the planner
+    # could not open. Stop here rather than run workers on a guessed plan.
+    if jq -e '.project_summary | startswith("UNREADABLE REFERENCE:")' "$PLAN_JSON" >/dev/null; then
+        printf '%s\n' "$(jq -r '.project_summary' "$PLAN_JSON")" >&2
+        die "The planner could not read something the request depends on. If it is a ticket or document behind a connector, sign that connector in for Claude Code (/mcp), allow its read tools with RALPH_ORCHESTRATOR_CLAUDE_TOOLS and use RALPH_ORCHESTRATOR=claude -- or put the details in the prompt."
+    fi
     jq -e '.tasks | type == "array" and length > 0' "$PLAN_JSON" >/dev/null || die "Planner returned no tasks"
 
     DUP_IDS="$(jq -r '[.tasks[].id] | group_by(.)[] | select(length > 1) | .[0]' "$PLAN_JSON")"

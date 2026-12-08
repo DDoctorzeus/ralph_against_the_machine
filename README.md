@@ -480,6 +480,28 @@ Set it to `claude` to have Claude do all of that instead. The other provider bec
 
 The setting is read on every invocation rather than stored with the run, so you can resume a run with a different orchestrator than it started with — useful when one provider has run out of quota. Both CLIs are still required either way.
 
+### Letting the orchestrator read a ticket
+
+```bash
+RALPH_ORCHESTRATOR=claude \
+RALPH_ORCHESTRATOR_CLAUDE_TOOLS="mcp__claude_ai_Atlassian_MCP__getJiraIssue" \
+./ratm.sh "Do the work described in ticket NSU-45"
+```
+
+Default:
+
+```text
+RALPH_ORCHESTRATOR_CLAUDE_TOOLS=        (no extra tools)
+```
+
+By default the orchestrator only has file tools, so a prompt that points at a ticket or an external document gives it nothing to read. `RALPH_ORCHESTRATOR_CLAUDE_TOOLS` is a space- or comma-separated list of extra tools the **Claude** orchestrator may use — normally the read tools of a connector (MCP server) you have already signed in for Claude Code with `/mcp`.
+
+The planner is told to read whatever the request refers to and to copy every requirement a worker needs into the tasks. Workers never get these tools, and don't need them.
+
+- Name the specific read tools rather than a whole server. A bare server name such as `mcp__claude_ai_Atlassian_MCP` allows every tool on it, including ones that edit tickets.
+- If the planner cannot read something the request depends on, it says so and the run stops before any worker starts, rather than planning from a guess.
+- Codex passes cannot use these tools. With `RALPH_ORCHESTRATOR=codex` the setting only takes effect on a pass that fails over to Claude, and a warning says so.
+
 ### Worker vs orchestrator model/effort
 
 ```bash
