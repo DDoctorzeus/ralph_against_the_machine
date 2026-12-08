@@ -1392,14 +1392,40 @@ WORKER
 
     rm -f "$task_md" "$progress"
 
-    git -C "$wt" add -A
-    git -C "$wt" \
-        -c user.name='Ralph Orchestrator' \
-        -c user.email='ralph@localhost' \
-        commit --allow-empty -m "ralph($id): $title" >/dev/null
-
-    git -C "$wt" rev-parse HEAD > "$TASK_DIR/$id.worker-commit"
+    commit_task_work "$id" "$wt" "ralph($id): $title" "$task_log" || return 1
     return 0
+}
+
+# Commits a finished task's worktree as the task's worker commit.
+# --no-verify: these are Ralph's internal commits on a throwaway task branch,
+# so the repo's own hooks (husky/commitlint/lint-staged, which reject the
+# "ralph(Txx): ..." message and can fail on worktree tooling) must not block
+# them; they only reach the ralph/<run_id> integration branch, which a
+# human reviews before merging. The callers run in `if`/`||` context where set -e is off, so a
+# failed commit is checked explicitly: otherwise HEAD would still be the base
+# commit and an empty change would be recorded and integrated as success.
+commit_task_work() {
+    local id="$1" wt="$2" msg="$3" log_file="$4"
+    local before after err
+    before="$(git -C "$wt" rev-parse HEAD)"
+    err="$(mktemp)"
+    if ! git -C "$wt" add -A 2>"$err" ||
+        ! git -C "$wt" \
+            -c user.name='Ralph Orchestrator' \
+            -c user.email='ralph@localhost' \
+            commit --no-verify --allow-empty -m "$msg" >/dev/null 2>>"$err"; then
+        { printf '\n===== COMMIT FAILED for %s =====\n' "$id"; cat "$err"; } >> "$log_file" 2>/dev/null || true
+        warn "$id: committing the finished work failed: $(head -n 3 "$err" | tr '\n' ' ')(see $log_file)"
+        rm -f "$err"
+        return 1
+    fi
+    rm -f "$err"
+    after="$(git -C "$wt" rev-parse HEAD)"
+    if [[ "$after" == "$before" ]]; then
+        warn "$id: git commit reported success but HEAD did not move; not recording a worker commit"
+        return 1
+    fi
+    printf '%s\n' "$after" > "$TASK_DIR/$id.worker-commit"
 }
 
 # Called when integrate_task()'s cherry-pick hits a conflict. Asks the orchestrator to
@@ -1669,12 +1695,7 @@ EOF
         # keeps assignments.tsv/cross-reference attribution accurate.
         if grep -qx 'STATUS: DONE' "$progress"; then
             rm -f "$task_md" "$progress"
-            git -C "$wt" add -A
-            git -C "$wt" \
-                -c user.name='Ralph Orchestrator' \
-                -c user.email='ralph@localhost' \
-                commit --allow-empty -m "ralph($id): $title (repaired by orchestrator)" >/dev/null
-            git -C "$wt" rev-parse HEAD > "$TASK_DIR/$id.worker-commit"
+            commit_task_work "$id" "$wt" "ralph($id): $title (repaired by orchestrator)" "$repair_log" || return 1
             AGENT["$id"]="$agent"
             return 0
         elif grep -qx 'STATUS: UNBLOCKED' "$progress"; then
