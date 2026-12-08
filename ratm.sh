@@ -1128,6 +1128,21 @@ verify_done_claim() {
 
     claim="$(cat "$progress" 2>/dev/null || true)"
 
+    # A human's answer to an escalation can override the original acceptance
+    # criteria (e.g. "pin 3.1.12 instead of 3.2.x"). The worker and repair
+    # prompts already carry it; without it here the verifier would hold the
+    # worker to the superseded criterion and reject every DONE claim.
+    local guidance_section=""
+    if [[ -f "$TASK_DIR/$id.human-guidance.md" ]]; then
+        guidance_section="## Guidance from a human, in response to a question the orchestrator raised
+
+This guidance takes precedence over the task description and acceptance criteria above wherever they conflict: judge the criteria as amended by it.
+
+$(cat "$TASK_DIR/$id.human-guidance.md")
+
+"
+    fi
+
     # Every property is listed in "required": Codex's structured output
     # rejects a schema with optional properties outright.
     cat > "$verify_schema" <<'JSON'
@@ -1154,7 +1169,7 @@ $(jq -r '"## Task: " + .title + "\n\n" + .description + "\n\n## Acceptance crite
 
 $USER_PROMPT
 
-## The worker's completion claim
+${guidance_section}## The worker's completion claim
 
 $claim
 
