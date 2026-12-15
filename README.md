@@ -612,6 +612,22 @@ RALPH_RESUME=.ralph/ralph-myrepo-20260101-120000-1234 ./ratm.sh
 
 If the script is killed, the terminal is closed, or the machine restarts partway through a run, point `RALPH_RESUME` (or `--resume`) at that run's directory (printed at the top of its output, and named `ralph-<repo>-<timestamp>-<pid>`) to continue it. No prompt is required — resuming re-plans nothing and skips the worker confirmation.
 
+You rarely need to work the command out yourself. Whenever a run that has reached worker execution exits without finishing (an error, a pause for input, a `FAIL` verdict, Ctrl-C, `kill`, or the terminal closing), it ends by printing the exact command to continue it:
+
+```text
+[resume] This run has not finished. To continue it from where it stopped:
+
+  cd /home/me/Projects/myrepo
+  RALPH_ALLOW_DIRTY=1 \
+  RALPH_ORCHESTRATOR=claude \
+    /home/me/ralph_against_the_machine/ratm.sh --resume /home/me/Projects/myrepo/.ralph/ralph-myrepo-20260101-120000-1234
+
+  Integrated work is kept, and unfinished tasks restart on their saved work.
+  T02 is waiting for your answer: read .../T02.question.md, write .../T02.human-answer.md.
+```
+
+`RALPH_*` settings are read fresh on every invocation rather than stored with the run, so the command carries the ones that were in effect (and the orchestrator, even if it was chosen with `-o`); change any of them before running it, for example to give workers a stronger model. Only `kill -9` skips the message. Worker passes still running at that moment are stopped with the run, so they don't carry on spending tokens in worktrees that are about to be removed.
+
 On resume, Ralph Against the Machine:
 
 - Reuses the original task plan, base commit and integration branch rather than starting over.
