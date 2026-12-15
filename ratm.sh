@@ -860,7 +860,73 @@ cleanup_worktrees() {
     fi
     git -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
 }
-trap cleanup_worktrees EXIT
+
+# Set once the run has got to the end with a PASS or WARN verdict; any other
+# exit leaves something a resume would pick up.
+RUN_COMPLETE=0
+RATM_SCRIPT="$(abspath "${BASH_SOURCE[0]}")"
+
+# Printed on every exit (error, die(), pause for input, Ctrl-C, SIGTERM,
+# SIGHUP -- bash runs the EXIT trap for all of them; only SIGKILL skips it)
+# once the run is resumable, i.e. run-meta.json exists. RALPH_* settings are
+# read fresh on resume rather than stored, so the ones in effect now are
+# carried into the command, plus the orchestrator in case it came from -o.
+announce_resume() {
+    local name q q_id
+    local -a env_parts=()
+
+    [[ "$RUN_COMPLETE" == "1" ]] && return 0
+    [[ -n "${RUN_DIR:-}" && -f "${RUN_META:-}" ]] || return 0
+
+    while IFS= read -r name; do
+        [[ "$name" == "RALPH_RESUME" || "$name" == "RALPH_ORCHESTRATOR" ]] && continue
+        env_parts+=("$name=$(printf '%q' "${!name}")")
+    done < <(compgen -e | grep '^RALPH_' | sort || true)
+    env_parts+=("RALPH_ORCHESTRATOR=$(printf '%q' "$ORCHESTRATOR")")
+
+    {
+        printf '\n\033[1;36m[resume]\033[0m This run has not finished. To continue it from where it stopped:\n\n'
+        printf '  cd %q\n' "$REPO_ROOT"
+        printf '  %s \\\n' "${env_parts[@]}"
+        printf '    %q --resume %q\n\n' "$RATM_SCRIPT" "$RUN_DIR"
+        printf '  Integrated work is kept, and unfinished tasks restart on their saved work.\n'
+        for q in "$RUN_DIR"/*.question.md; do
+            [[ -f "$q" ]] || continue
+            q_id="$(basename "$q" .question.md)"
+            [[ -f "$RUN_DIR/$q_id.human-answer.md" ]] && continue
+            printf '  %s is waiting for your answer: read %s, write %s/%s.human-answer.md.\n' \
+                "$q_id" "$q" "$RUN_DIR" "$q_id"
+        done
+    } >&2
+}
+
+# Kills a process and all its descendants, children first, so a worker's
+# codex/claude CLI goes down with the subshell that started it.
+kill_tree() {
+    local child
+    for child in $(pgrep -P "$1" 2>/dev/null || true); do
+        kill_tree "$child"
+    done
+    kill -TERM "$1" 2>/dev/null || true
+}
+
+# On an early exit (die, Ctrl-C, SIGTERM, SIGHUP) worker passes may still be
+# running in the background. Without this they carry on as orphans: spending
+# tokens and writing into worktrees that cleanup is about to snapshot and
+# remove. Stopped first so the snapshots are of work that is no longer moving.
+stop_background_workers() {
+    local pid
+    for pid in $(jobs -p 2>/dev/null || true); do
+        kill_tree "$pid"
+    done
+}
+
+on_exit() {
+    stop_background_workers
+    cleanup_worktrees
+    announce_resume || true
+}
+trap on_exit EXIT
 
 if [[ -z "$RESUME_RUN_DIR" ]]; then
     # JSON schema forced onto the planning pass output: a project summary plus
@@ -2645,6 +2711,8 @@ case "${CROSS:-n}" in
         log "Cross-reference skipped"
         ;;
 esac
+
+[[ "$VERDICT" == "FAIL" ]] || RUN_COMPLETE=1
 
 printf '\n\033[1mRun complete\033[0m\n'
 printf '  Base:        %s\n' "$BASE_COMMIT"
